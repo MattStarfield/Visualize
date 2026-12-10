@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { studioPage, esc } from "./director.mjs";
+import { studioPage, esc, normalizeVoice } from "./director.mjs";
 
 const sampleSpec = () => ({
   title: "High-Bypass Turbofan",
@@ -239,6 +239,8 @@ test("embedded runtime exposes window.__studio, evaluates live tryOut, and resol
       "sd-challenge-status", "sd-continue-btn", "sd-subtitle", "sd-subtitle-text",
       "sd-sub-progress-fill", "sd-tune", "sd-tune-btn", "sd-challenge-btn",
       "sd-prev", "sd-play", "sd-next", "sd-reset-btn",
+      "sd-narration-msg", "sd-phone-hint", "sd-variant-menu-btn", "sd-variant-menu-label",
+      "sd-variant-menu", "sd-bottom",
     ].map((id) => [id, makeEl()]),
   );
 
@@ -312,6 +314,7 @@ function runRuntime(spec, opts = {}) {
   const makeEl = (tag = "div") => {
     const attrs = new Map();
     const children = [];
+    const listeners = {};
     return {
       tagName: tag.toUpperCase(),
       dataset: {},
@@ -324,10 +327,12 @@ function runRuntime(spec, opts = {}) {
       clientWidth: 1280,
       clientHeight: 720,
       children,
+      listeners,
       setAttribute(k, v) { attrs.set(k, String(v)); },
       getAttribute(k) { return attrs.get(k) ?? null; },
       removeAttribute(k) { attrs.delete(k); },
-      addEventListener() {},
+      addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+      fire(type, ev = {}) { for (const fn of listeners[type] || []) fn(ev); },
       append(...nodes) { children.push(...nodes); },
       appendChild(node) { children.push(node); return node; },
       replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
@@ -345,6 +350,8 @@ function runRuntime(spec, opts = {}) {
       "sd-challenge-status", "sd-continue-btn", "sd-subtitle", "sd-subtitle-text",
       "sd-sub-progress-fill", "sd-tune", "sd-tune-btn", "sd-challenge-btn",
       "sd-prev", "sd-play", "sd-next", "sd-reset-btn",
+      "sd-narration-msg", "sd-phone-hint", "sd-variant-menu-btn", "sd-variant-menu-label",
+      "sd-variant-menu", "sd-bottom",
     ].map((id) => [id, makeEl()]),
   );
 
@@ -383,7 +390,7 @@ function runRuntime(spec, opts = {}) {
     performance: { now: () => nowMs },
     requestAnimationFrame: (cb) => { rafCallback = cb; return 1; },
     URLSearchParams,
-    Audio: class { play() { return Promise.resolve(); } pause() {} },
+    Audio: opts.Audio ?? class { play() { return Promise.resolve(); } pause() {} },
     console: consoleMock,
   };
   sandbox.globalThis = sandbox;
@@ -392,6 +399,8 @@ function runRuntime(spec, opts = {}) {
   return {
     api: windowMock.__studio,
     errors,
+    el: (id) => ids.get(id),
+    click: (id) => ids.get(id).fire("click", {}),
     stepFrame(deltaMs) {
       nowMs += deltaMs;
       const cb = rafCallback;
@@ -551,4 +560,287 @@ test("3-arg simModel(params, variant, t) receives live elapsed seconds on tick w
   r2.stepFrame(16);
   r2.stepFrame(16);
   assert.equal(r2.sandbox.__sim2Count, countAfterInit);
+});
+
+// ---- Narration pool, playback and variant inputs ----
+
+
+const clip = (audio, text, extra = {}) => ({ duration: 2, type: "audio/mpeg", audio, text, ...extra });
+
+test("normalizeVoice stores each distinct payload once and keeps null steps", () => {
+  const voice = {
+    voice: "af_heart",
+    variants: {
+      a: [clip("AAA", "one"), null, clip("BBB", "three")],
+      b: [clip("AAA", "one"), null, clip("BBB", "three")],
+      c: [clip("CCC", "uno"), null, clip("BBB", "three")],
+    },
+  };
+  const pooled = normalizeVoice(voice);
+  assert.equal(pooled.voice, "af_heart");
+  assert.deepEqual(pooled.pool, [
+    { type: "audio/mpeg", audio: "AAA" },
+    { type: "audio/mpeg", audio: "BBB" },
+    { type: "audio/mpeg", audio: "CCC" },
+  ]);
+  assert.deepEqual(pooled.variants.a, [{ duration: 2, text: "one", src: 0 }, null, { duration: 2, text: "three", src: 1 }]);
+  assert.equal(pooled.variants.c[0].src, 2);
+  assert.equal(pooled.variants.c[1], null);
+});
+
+test("normalizeVoice reads bare maps and arrays, keeps an untyped clip untyped, and is idempotent", () => {
+  assert.equal(normalizeVoice(null), null);
+  assert.equal(normalizeVoice(undefined), null);
+  const bareMap = normalizeVoice({ x: [{ duration: 1, audio: "QQ", text: "t" }] });
+  assert.deepEqual(bareMap.pool, [{ audio: "QQ" }], "an untyped clip has no type, so the player keeps its default");
+  assert.deepEqual(bareMap.variants.x, [{ duration: 1, text: "t", src: 0 }]);
+  const bareArray = normalizeVoice([clip("ZZ", "z")]);
+  assert.deepEqual(Object.keys(bareArray.variants), ["default"]);
+  const pooled = normalizeVoice({ voice: "v", variants: { a: [clip("A1", "a"), clip("A1", "a")], b: [clip("B1", "b")] } });
+  assert.deepEqual(normalizeVoice(pooled), pooled, "a pooled voice passes through unchanged");
+  assert.deepEqual(normalizeVoice(JSON.parse(JSON.stringify(pooled))), pooled);
+});
+
+test("studioPage pools identical clips across variants, writes phoneView as a boolean, and keeps voice last", () => {
+  const spec = sampleSpec();
+  spec.voice.variants.fighter = spec.voice.variants.airliner.map((c) => ({ ...c }));
+  const cfg = extractConfig(studioPage(spec));
+  assert.equal(cfg.voice.pool.length, 1, "four clips with one payload are stored once");
+  assert.equal(cfg.voice.variants.fighter[1].src, 0);
+  assert.equal(cfg.phoneView, false);
+  const keys = Object.keys(cfg);
+  assert.equal(keys.at(-1), "voice");
+  assert.equal(keys.at(-2), "phoneView");
+  assert.equal(extractConfig(studioPage({ ...spec, phoneView: true })).phoneView, true);
+  assert.equal(extractConfig(studioPage({ ...spec, phoneView: "yes" })).phoneView, false);
+  assert.equal(extractConfig(studioPage({ ...spec, voice: null })).voice, null);
+});
+
+// A scripted Audio element: play() resolves (or rejects with FakeAudio.rejectWith), and finish()
+// fires "pause" then "ended" the way browsers do when a clip reaches its end.
+function makeFakeAudio() {
+  class FakeAudio {
+    static instances = [];
+    static plays = [];
+    static rejectWith = null;
+    constructor() {
+      FakeAudio.instances.push(this);
+      this.paused = true;
+      this.ended = false;
+      this.src = "";
+      this.duration = NaN;
+      this.currentTime = 0;
+    }
+    play() {
+      FakeAudio.plays.push(this.src);
+      if (FakeAudio.rejectWith) {
+        const err = new Error("refused");
+        err.name = FakeAudio.rejectWith;
+        return Promise.reject(err);
+      }
+      this.paused = false;
+      this.ended = false;
+      return Promise.resolve();
+    }
+    pause() {
+      if (this.paused) return;
+      this.paused = true;
+      this.onpause?.();
+    }
+    removeAttribute(k) {
+      if (k === "src") this.src = "";
+    }
+    load() {}
+    finish() {
+      this.ended = true;
+      this.paused = true;
+      this.onpause?.();
+      this.onended?.();
+    }
+    systemPause() {
+      this.paused = true;
+      this.onpause?.();
+    }
+  }
+  return FakeAudio;
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+const playbackSpec = (overrides = {}) => ({
+  ...sampleSpec(),
+  steps: ["One", "Two", "Three"].map((t, i) => ({
+    step: i, tab: t, title: t, narration: `${t} narration.`, sim: {}, callouts: [], tryOut: null,
+  })),
+  voice: {
+    voice: "af_heart",
+    variants: {
+      airliner: [clip("QUFB", "One."), clip("QkJC", "Two."), clip("Q0ND", "Three.")],
+      fighter: [clip("QUFB", "One."), clip("QkJC", "Two."), clip("Q0ND", "Three.")],
+    },
+  },
+  ...overrides,
+});
+
+test("narration plays through one reused element, and a clip's end advances the step", async () => {
+  const FakeAudio = makeFakeAudio();
+  const rt = runRuntime(playbackSpec(), { Audio: FakeAudio });
+  rt.click("sd-play");
+  await flush();
+  assert.equal(rt.api.state().narration.status, "playing");
+  assert.equal(FakeAudio.instances.length, 1);
+  FakeAudio.instances[0].finish();
+  await flush();
+  assert.equal(rt.api.currentStep, 1, "the pause that comes with the clip's end must not stop playback");
+  assert.equal(rt.api.state().playing, true);
+  FakeAudio.instances[0].finish();
+  await flush();
+  assert.equal(rt.api.currentStep, 2);
+  assert.equal(FakeAudio.instances.length, 1, "three steps of narration use one element");
+  assert.deepEqual(FakeAudio.plays, [
+    "data:audio/mpeg;base64,QUFB",
+    "data:audio/mpeg;base64,QkJC",
+    "data:audio/mpeg;base64,Q0ND",
+  ]);
+});
+
+test("a narration that does not start is shown and pauses playback; Play retries", async () => {
+  const FakeAudio = makeFakeAudio();
+  FakeAudio.rejectWith = "NotSupportedError";
+  const rt = runRuntime(playbackSpec(), { Audio: FakeAudio });
+  rt.click("sd-play");
+  await flush();
+  const st = rt.api.state();
+  assert.deepEqual({ ...st.narration }, { status: "failed", error: "NotSupportedError" });
+  assert.equal(st.playing, false);
+  assert.equal(rt.el("sd-subtitle").dataset.state, "failed");
+  assert.match(rt.el("sd-narration-msg").textContent, /Narration didn't start — tap Play \(NotSupportedError\)/);
+  // No silent advance: time passes and the step stays.
+  rt.stepFrame(20000);
+  assert.equal(rt.api.currentStep, 0);
+  FakeAudio.rejectWith = null;
+  rt.click("sd-play");
+  await flush();
+  assert.equal(rt.api.state().narration.status, "playing");
+  assert.equal(rt.el("sd-subtitle").dataset.state, "expanded");
+});
+
+test("a pause the player did not cause pauses the player", async () => {
+  const FakeAudio = makeFakeAudio();
+  const rt = runRuntime(playbackSpec(), { Audio: FakeAudio });
+  rt.click("sd-play");
+  await flush();
+  FakeAudio.instances[0].systemPause();
+  assert.equal(rt.api.state().playing, false);
+  assert.equal(rt.api.currentStep, 0);
+});
+
+test("a step with no clip, or sound off, runs the silent timer", async () => {
+  const FakeAudio = makeFakeAudio();
+  const spec = playbackSpec();
+  spec.voice.variants.airliner[0] = null;
+  const rt = runRuntime(spec, { Audio: FakeAudio });
+  rt.click("sd-play");
+  await flush();
+  assert.equal(rt.api.state().narration.status, "silent");
+  assert.equal(FakeAudio.plays.length, 0);
+  rt.stepFrame(16);
+  rt.stepFrame(6000);
+  assert.equal(rt.api.currentStep, 1, "the silent timer advances after the step's duration");
+  await flush();
+  assert.equal(rt.api.state().narration.status, "playing");
+});
+
+test("Play on the last step plays that step; after it ends, Play restarts at step 1 and plays", async () => {
+  const FakeAudio = makeFakeAudio();
+  const rt = runRuntime(playbackSpec(), { Audio: FakeAudio });
+  rt.api.seekStep(2);
+  rt.click("sd-play");
+  await flush();
+  assert.equal(rt.api.currentStep, 2, "Play on the last step stays on it");
+  assert.equal(rt.api.state().narration.status, "playing");
+  assert.equal(FakeAudio.plays.at(-1), "data:audio/mpeg;base64,Q0ND");
+  FakeAudio.instances[0].finish();
+  await flush();
+  assert.equal(rt.api.state().playing, false);
+  assert.equal(rt.api.state().ended, true);
+  rt.click("sd-play");
+  await flush();
+  assert.equal(rt.api.currentStep, 0);
+  assert.equal(rt.api.state().playing, true);
+  assert.equal(FakeAudio.plays.at(-1), "data:audio/mpeg;base64,QUFB", "the restart actually plays");
+});
+
+test("narration() reports each step's pool index and type", () => {
+  const rt = runRuntime(playbackSpec());
+  const map = rt.api.narration();
+  assert.deepEqual([...map.airliner.map((n) => n.poolIndex)], [0, 1, 2]);
+  assert.deepEqual([...map.fighter.map((n) => n.poolIndex)], [0, 1, 2]);
+  assert.equal(map.airliner[0].type, "audio/mpeg");
+});
+
+// Clicking variant v at step k must give the inputs of seeking step k under v.
+function clickEqualsSeek(spec) {
+  const rt = runRuntime(spec);
+  const names = spec.variants.map((v) => v.name);
+  const broken = [];
+  for (let k = 0; k < spec.steps.length; k++) {
+    for (const v of names) {
+      rt.api.setVariant(names[0]);
+      rt.api.seekStep(k);
+      rt.api.setVariant(v);
+      const clicked = rt.api.state().params;
+      rt.api.seekStep(k);
+      const seeked = rt.api.state().params;
+      if (JSON.stringify(clicked) !== JSON.stringify(seeked)) broken.push(`${k}/${v}`);
+    }
+  }
+  return broken;
+}
+
+test("a variant click keeps the step's own inputs (dense, sparse, and shared defaults)", () => {
+  const base = sampleSpec();
+  const steps = [
+    { step: 0, tab: "A", title: "A", narration: "", sim: { throttle: 0.4 }, callouts: [] },
+    { step: 1, tab: "B", title: "B", narration: "", sim: { throttle: 0.6, flap: 2 }, callouts: [] },
+    { step: 2, tab: "C", title: "C", narration: "", sim: {}, callouts: [] },
+  ];
+  const dense = {
+    ...base, steps,
+    variants: [
+      { name: "x", label: "X", defaults: { bypassRatio: 8, throttle: 0.85, flap: 0 } },
+      { name: "y", label: "Y", defaults: { bypassRatio: 1, throttle: 0.85, flap: 0 } },
+    ],
+  };
+  const sparse = {
+    ...base, steps,
+    variants: [
+      { name: "x", label: "X", defaults: { bypassRatio: 8, throttle: 0.85 } },
+      { name: "y", label: "Y", defaults: { flap: 3 } },
+      { name: "z", label: "Z", defaults: { bypassRatio: 2 } },
+    ],
+  };
+  assert.deepEqual(clickEqualsSeek(dense), []);
+  assert.deepEqual(clickEqualsSeek(sparse), []);
+
+  // The shared default (throttle) must not overwrite the step's own input on a click.
+  const rt = runRuntime(dense);
+  rt.api.seekStep(1);
+  rt.api.setVariant("y");
+  assert.equal(rt.api.state().params.throttle, 0.6);
+  assert.equal(rt.api.state().params.bypassRatio, 1);
+  // An input the learner touched is kept; a key that tells the variants apart follows the variant.
+  rt.api.setSim({ flap: 5, bypassRatio: 4 });
+  rt.api.setVariant("x");
+  assert.equal(rt.api.state().params.flap, 5);
+  assert.equal(rt.api.state().params.bypassRatio, 8);
+});
+
+test("setCaptions sets the narration card state", () => {
+  const rt = runRuntime(playbackSpec());
+  rt.api.setCaptions(false);
+  assert.equal(rt.el("sd-subtitle").dataset.state, "collapsed");
+  assert.equal(rt.api.state().captionsOpen, false);
+  rt.api.setCaptions(true);
+  assert.equal(rt.el("sd-subtitle").dataset.state, "expanded");
 });

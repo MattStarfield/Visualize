@@ -58,6 +58,9 @@ const ICONS = {
   reset: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.8a5.2 5.2 0 1 1-5 6.5h1.6A3.6 3.6 0 1 0 8 4.4v2.3L4.4 3.6 8 .5z"/></svg>`,
   sound: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5z"/><path class="sd-sound-wave" d="M11 5.3a3.8 3.8 0 0 1 0 5.4M12.9 3.6a6.2 6.2 0 0 1 0 8.8"/></svg>`,
   theme: `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3.4"/><path d="M8 1.6v1.4M8 13v1.4M1.6 8H3M13 8h1.4M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/></svg>`,
+  // Phone-only icons (hidden on desktop): the Challenge button and the variant menu's chevron.
+  challenge: `<svg class="sd-icon-phone" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8h1.6v12.4H3zM5.4 2.4h7.8l-2 3.1 2 3.1H5.4z"/></svg>`,
+  chevron: `<svg class="sd-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.6 10.2 8 5.8l4.4 4.4-1.1 1.1L8 8l-3.3 3.3z"/></svg>`,
 };
 
 function normalizeSteps(steps) {
@@ -140,6 +143,64 @@ function normalizeControls(controls) {
   }));
 }
 
+/**
+ * Stores each distinct narration payload once.
+ *
+ * Accepts every shape the runtime reads (`{ voice, variants: { [name]: clips } }`, a bare
+ * `{ [name]: clips }` map, a bare clip array, or a voice this function already pooled) and returns
+ * `{ voice, pool: [{ type, audio }], variants: { [name]: [{ duration, text, src } | null] } }`,
+ * where `src` indexes `pool`. A lesson's narration is usually identical across its variants, so
+ * pooling removes one copy of every clip per extra variant. Returns null for a missing voice.
+ */
+export function normalizeVoice(voice) {
+  if (voice == null || typeof voice !== "object") return null;
+
+  const pool = [];
+  const poolIndex = new Map();
+  const addPayload = (type, audio) => {
+    const key = `${type ?? ""}\u0000${audio}`;
+    if (!poolIndex.has(key)) {
+      poolIndex.set(key, pool.length);
+      pool.push(type == null ? { audio } : { type, audio });
+    }
+    return poolIndex.get(key);
+  };
+
+  const alreadyPooled = Array.isArray(voice.pool);
+  const poolClip = (clip) => {
+    if (!clip || typeof clip !== "object") return null;
+    const out = {};
+    if (clip.duration != null) out.duration = clip.duration;
+    if (clip.text != null) out.text = clip.text;
+    if (alreadyPooled && Number.isInteger(clip.src) && voice.pool[clip.src]) {
+      const entry = voice.pool[clip.src];
+      out.src = addPayload(entry.type ?? null, String(entry.audio ?? ""));
+    } else if (clip.audio != null && clip.audio !== "") {
+      out.src = addPayload(clip.type ?? null, String(clip.audio));
+    } else {
+      out.src = null;
+    }
+    return out;
+  };
+
+  let name = null;
+  let lists;
+  if (Array.isArray(voice)) {
+    lists = { default: voice };
+  } else if (voice.variants && typeof voice.variants === "object" && !Array.isArray(voice.variants)) {
+    name = voice.voice ?? null;
+    lists = voice.variants;
+  } else {
+    lists = voice;
+  }
+
+  const variants = {};
+  for (const [key, list] of Object.entries(lists)) {
+    if (Array.isArray(list)) variants[key] = list.map(poolClip);
+  }
+  return { voice: name, pool, variants };
+}
+
 // Browser-side Director runtime. Serialized via toString() into the standalone HTML page,
 // so it must not reference any module-scoped identifiers outside its own body.
 function directorRuntime(CONFIG, externalSimModel) {
@@ -165,6 +226,19 @@ function directorRuntime(CONFIG, externalSimModel) {
   const playBtn = $("sd-play");
   const nextBtn = $("sd-next");
   const resetBtn = $("sd-reset-btn");
+  const narrationMsgEl = $("sd-narration-msg");
+  const phoneHintEl = $("sd-phone-hint");
+  const variantMenuBtn = $("sd-variant-menu-btn");
+  const variantMenuLabel = $("sd-variant-menu-label");
+  const variantMenuEl = $("sd-variant-menu");
+  const bottomEl = $("sd-bottom");
+  const query = (sel) => (typeof document.querySelector === "function" ? document.querySelector(sel) : null);
+  const stageEl = query(".sd-stage");
+  const variantsEl = query(".sd-variants");
+  const topChromeEls = [query(".sd-brand"), $("sd-steps"), $("sd-telemetry"), query(".sd-utils")];
+  const homeOf = (el) => (el && el.parentNode ? { parent: el.parentNode, next: el.nextSibling } : null);
+  const variantsHome = homeOf(variantsEl);
+  const phoneHintHome = homeOf(phoneHintEl);
 
   const STEPS = CONFIG.steps || [];
   const VARIANTS = CONFIG.variants || [];
@@ -241,10 +315,17 @@ function directorRuntime(CONFIG, externalSimModel) {
     variant: initialVariant,
     theme: CONFIG.themeDefault === "dark" ? "dark" : "light",
     playing: false,
+    ended: false,
+    narration: { status: "none", error: null },
     soundOn: true,
     controlsOpen: false,
     captionsCollapsed: false,
     challengePinned: false,
+    challengeDismissed: false,
+    challengeExpanded: false,
+    telemetryExpanded: false,
+    variantMenuOpen: false,
+    layout: "desktop",
     verifiedSteps: new Set(),
     userTouched: new Set(),
     params: { ...(VARIANTS[0]?.defaults || {}), ...(STEPS[0]?.sim || {}) },
@@ -254,7 +335,11 @@ function directorRuntime(CONFIG, externalSimModel) {
   };
 
   let controller = null;
+  // One narration element, created inside the first Play tap and reused for every clip: iOS Safari
+  // lets an element play without a tap only after a tap has played it once.
   let audioEl = null;
+  let clipToken = 0;
+  let clipLive = false;
   let silentTimerStart = 0;
   let silentDuration = 5.5;
   let lastFrameTime = performance.now();
@@ -308,6 +393,8 @@ function directorRuntime(CONFIG, externalSimModel) {
     return ctrl.unit ? `${formatted}${ctrl.unit}` : formatted;
   }
 
+  // Returns the step's clip as { duration, text, type, audio, poolIndex } (or null). A pooled voice
+  // (built by normalizeVoice) stores each payload once in VOICE.pool; older shapes carry it inline.
   function getVoiceClip(stepIdx, variantName) {
     if (!VOICE) return null;
     const map = VOICE.variants && typeof VOICE.variants === "object" ? VOICE.variants : VOICE;
@@ -317,19 +404,201 @@ function directorRuntime(CONFIG, externalSimModel) {
       (Array.isArray(VOICE) ? VOICE : null) ||
       (map && typeof map === "object" ? Object.values(map).find((v) => Array.isArray(v)) : null);
     if (!list) return null;
-    return list[stepIdx] || null;
+    const clip = list[stepIdx] || null;
+    if (!clip) return null;
+    if (Array.isArray(VOICE.pool) && "src" in clip) {
+      const entry = Number.isInteger(clip.src) ? VOICE.pool[clip.src] : null;
+      return {
+        duration: clip.duration,
+        text: clip.text,
+        type: entry?.type,
+        audio: entry?.audio ?? null,
+        poolIndex: entry ? clip.src : null,
+      };
+    }
+    return { ...clip, poolIndex: null };
   }
 
+  // Stops the reused narration element without replacing it, so iOS keeps the playback the first
+  // Play tap unlocked. Bumping clipToken first makes the element's pending events stale.
   function stopAudio() {
-    if (audioEl) {
-      try {
-        audioEl.pause();
-        audioEl.onended = null;
-        audioEl.onerror = null;
-        audioEl.src = "";
-      } catch {}
-      audioEl = null;
+    clipToken += 1;
+    clipLive = false;
+    if (!audioEl) return;
+    try {
+      audioEl.pause();
+      if (typeof audioEl.removeAttribute === "function") audioEl.removeAttribute("src");
+      if (typeof audioEl.load === "function") audioEl.load();
+    } catch {}
+  }
+
+  // The inputs a step starts with under a variant: the variant's defaults, then the step's own
+  // inputs, then (for a non-default variant) the keys that tell the variants apart. seekStep and
+  // setVariant both use it, so clicking a variant at step k equals seeking step k under it.
+  function stepParams(step, vObj) {
+    const next = { ...(vObj?.defaults || {}), ...(step?.sim || {}) };
+    if (VARIANTS.length > 1 && vObj && vObj.name !== VARIANTS[0].name) {
+      for (const vk of variantKeys) {
+        if (vObj.defaults && vk in vObj.defaults) next[vk] = vObj.defaults[vk];
+      }
     }
+    return next;
+  }
+
+  // ---- Phone layouts: the stage band, the scene's layout hint, and chrome placement ----
+  // "portrait-phone" draws the scene in the band between the top chrome and the bottom stack;
+  // "landscape-phone" keeps the scene full screen under floating chrome; "desktop" is unchanged.
+  const PORTRAIT_QUERY = "(max-width: 560px) and (orientation: portrait)";
+  const LANDSCAPE_QUERY = "(max-height: 500px) and (max-width: 960px) and (orientation: landscape)";
+  const band = { top: 0, bottom: window.innerHeight || 720, offsetX: 0, offsetY: 0 };
+  let layoutDirty = true;
+  let sceneLayout = null;
+  let captionsDefaultApplied = false;
+
+  function scheduleLayout() {
+    layoutDirty = true;
+  }
+
+  function matches(query) {
+    try {
+      return typeof window.matchMedia === "function" && window.matchMedia(query).matches;
+    } catch {
+      return false;
+    }
+  }
+
+  function detectLayout() {
+    if (matches(PORTRAIT_QUERY)) return "portrait-phone";
+    if (matches(LANDSCAPE_QUERY)) return "landscape-phone";
+    return "desktop";
+  }
+
+  function rectOf(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function" || el.hidden) return null;
+    const r = el.getBoundingClientRect();
+    return r && r.width > 0 && r.height > 0 ? r : null;
+  }
+
+  // Moves a node between its home and a phone container (the DOM keeps one copy, so the selectors
+  // and the listeners on it never change).
+  function placeNode(el, home, phoneParent, phone) {
+    if (!el || !home?.parent) return;
+    if (phone && phoneParent && el.parentNode !== phoneParent) phoneParent.appendChild(el);
+    else if (!phone && el.parentNode !== home.parent) home.parent.insertBefore(el, home.next);
+  }
+
+  function setVariantMenu(open) {
+    state.variantMenuOpen = Boolean(open) && state.layout !== "desktop" && Boolean(variantMenuEl);
+    if (variantMenuEl) variantMenuEl.hidden = !state.variantMenuOpen;
+    if (variantMenuBtn) variantMenuBtn.setAttribute("aria-expanded", String(state.variantMenuOpen));
+  }
+
+  function updateVariantMenuLabel() {
+    if (!variantMenuLabel) return;
+    variantMenuLabel.textContent = getVariantObj(state.variant).label || state.variant;
+  }
+
+  function updatePhoneHint() {
+    if (!phoneHintEl) return;
+    let text = "Pinch to zoom, drag to move";
+    if (state.layout === "landscape-phone" && CONFIG.phoneView) {
+      text = "Turn your phone upright for a larger diagram";
+    } else if (state.layout === "portrait-phone" && !CONFIG.phoneView) {
+      text = "Made for a larger screen: turn your phone sideways or pinch to zoom";
+    }
+    phoneHintEl.textContent = text;
+  }
+
+  // The hint the scene gets: "desktop" outside the phone layouts, else the band's shape, with
+  // hysteresis so a near-square band does not flip the scene back and forth.
+  function sceneLayoutHint() {
+    if (state.layout === "desktop") return "desktop";
+    const w = canvas?.clientWidth || window.innerWidth || 1;
+    const h = canvas?.clientHeight || window.innerHeight || 1;
+    if (sceneLayout === "portrait") return h > w * 0.9 ? "portrait" : "landscape";
+    if (sceneLayout === "landscape") return h > w * 1.1 ? "portrait" : "landscape";
+    return h >= w ? "portrait" : "landscape";
+  }
+
+  function reapplyStepToScene() {
+    const step = STEPS[state.step];
+    if (!controller || !step) return;
+    try {
+      controller.setFocus?.(step.focus, step.accents || null);
+      controller.setReveal?.(step.reveal);
+      controller.setCamera?.(step.camera?.preset ?? "hero", step.camera?.zoom ?? 1);
+    } catch (err) {
+      console.error("[studio] re-applying the step after setLayout threw:", err);
+      recordIssue("runtime", "setLayout", err);
+    }
+  }
+
+  // Reads layout rects, so it runs only when something changed (load, resize, a step change, a
+  // panel opening or closing), never every frame.
+  function measureLayout() {
+    layoutDirty = false;
+    const previous = state.layout;
+    state.layout = detectLayout();
+    if (document.body?.dataset) document.body.dataset.layout = state.layout;
+    const phone = state.layout !== "desktop";
+    if (state.layout !== previous) {
+      placeNode(variantsEl, variantsHome, variantMenuEl, phone);
+      placeNode(phoneHintEl, phoneHintHome, bottomEl, state.layout === "portrait-phone");
+      setVariantMenu(false);
+      if (phone && !captionsDefaultApplied) {
+        captionsDefaultApplied = true;
+        state.captionsCollapsed = true;
+        updateSubtitle();
+      }
+    }
+    updatePhoneHint();
+
+    const H = window.innerHeight || 720;
+    const style = document.body?.style;
+    if (state.layout === "portrait-phone") {
+      let topEdge = 0;
+      for (const el of topChromeEls) {
+        const r = rectOf(el);
+        if (r) topEdge = Math.max(topEdge, r.bottom);
+      }
+      const stack = rectOf(bottomEl);
+      band.top = Math.round(topEdge + 2);
+      band.bottom = Math.round(stack ? stack.top - 2 : H);
+    } else {
+      band.top = 0;
+      band.bottom = H;
+    }
+    if (style && typeof style.setProperty === "function") {
+      style.setProperty("--sd-band-top", `${band.top}px`);
+      style.setProperty("--sd-band-bottom", `${Math.max(0, H - band.bottom)}px`);
+      const stack = phone ? rectOf(bottomEl) : null;
+      style.setProperty("--sd-stack-top", `${Math.round(stack ? H - stack.top : 0)}px`);
+    }
+    const stageRect = rectOf(stageEl);
+    band.offsetX = stageRect ? stageRect.left : 0;
+    band.offsetY = stageRect ? stageRect.top : 0;
+
+    try {
+      controller?.resize?.();
+    } catch (err) {
+      console.error("[studio] resize threw:", err);
+      recordIssue("runtime", "resize", err);
+    }
+    const hint = sceneLayoutHint();
+    if (hint !== sceneLayout) {
+      const mounted = sceneLayout !== null;
+      sceneLayout = hint;
+      if (mounted && controller && typeof controller.setLayout === "function") {
+        try {
+          controller.setLayout(hint);
+        } catch (err) {
+          console.error("[studio] setLayout threw:", err);
+          recordIssue("runtime", "setLayout", err);
+        }
+        reapplyStepToScene();
+      }
+    }
+    layoutCallouts();
   }
 
   function setProgress(ratio) {
@@ -436,16 +705,31 @@ function directorRuntime(CONFIG, externalSimModel) {
     state.telemetrySnapshot = snap;
   }
 
+  // The narration card has three states: "collapsed" (one row), "expanded" (the whole text) and
+  // "failed" (a clip that did not start, with the error name). Desktop styles key on data-collapsed.
   function updateSubtitle() {
     const step = STEPS[state.step];
     const clip = getVoiceClip(state.step, state.variant);
     const text = (clip && clip.text) || step?.narration || step?.title || "";
+    const failed = state.narration.status === "failed";
     if (subtitleTextEl) subtitleTextEl.textContent = text;
-    if (subtitleBtn) {
-      subtitleBtn.dataset.collapsed = String(state.captionsCollapsed);
-      subtitleBtn.setAttribute("aria-pressed", String(!state.captionsCollapsed));
-      subtitleBtn.style.display = text ? "" : "none";
+    if (narrationMsgEl) {
+      narrationMsgEl.textContent = failed
+        ? `Narration didn't start — tap Play (${state.narration.error || "Error"})`
+        : "";
     }
+    if (subtitleBtn) {
+      subtitleBtn.dataset.collapsed = String(state.captionsCollapsed && !failed);
+      subtitleBtn.dataset.state = failed ? "failed" : state.captionsCollapsed ? "collapsed" : "expanded";
+      subtitleBtn.setAttribute("aria-pressed", String(!state.captionsCollapsed));
+      subtitleBtn.style.display = text || failed ? "" : "none";
+    }
+  }
+
+  function setNarration(status, error = null) {
+    const changed = state.narration.status !== status || state.narration.error !== error;
+    state.narration = { status, error };
+    if (changed) updateSubtitle();
   }
 
   function evaluateChallenge(throttlePerStep = false) {
@@ -454,7 +738,7 @@ function directorRuntime(CONFIG, externalSimModel) {
     const hasTryOut = Boolean(tryOut);
 
     if (challengeBtn) {
-      challengeBtn.setAttribute("aria-pressed", String(hasTryOut && !challengeEl?.hidden));
+      challengeBtn.setAttribute("aria-pressed", String(hasTryOut && !state.challengeDismissed));
     }
     if (!challengeEl) return;
 
@@ -480,7 +764,12 @@ function directorRuntime(CONFIG, externalSimModel) {
       if (ok) state.verifiedSteps.add(state.step);
     }
 
-    challengeEl.hidden = false;
+    // Runs every tick, so it keeps the learner's choices: a dismissed card stays hidden and a
+    // collapsed (phone) card stays collapsed until the learner changes it or the step changes.
+    const wasHidden = challengeEl.hidden;
+    challengeEl.hidden = state.challengeDismissed;
+    challengeEl.dataset.expanded = String(state.challengeExpanded);
+    if (wasHidden !== challengeEl.hidden) scheduleLayout();
     challengeEl.dataset.verified = String(ok);
     if (challengePromptEl) challengePromptEl.textContent = tryOut.prompt;
     if (challengeStatusEl) {
@@ -550,10 +839,13 @@ function directorRuntime(CONFIG, externalSimModel) {
     }
     const W = window.innerWidth || 1280;
     const H = window.innerHeight || 720;
-    const marginX = 20;
-    const minY = 88;
+    // In the portrait phone layout the scene draws in a band between the top chrome and the bottom
+    // stack, so callouts are clamped to that band; elsewhere the clamps are the desktop ones.
+    const inBand = state.layout === "portrait-phone";
+    const marginX = inBand ? 10 : 20;
+    const minY = inBand ? band.top + 6 : 88;
     const bottomReserve = state.controlsOpen ? 196 : 144;
-    const maxYBase = Math.max(minY + 40, H - bottomReserve);
+    const maxYBase = inBand ? Math.max(minY + 40, band.bottom - 6) : Math.max(minY + 40, H - bottomReserve);
 
     const visible = [];
     for (const node of calloutNodes) {
@@ -580,6 +872,9 @@ function directorRuntime(CONFIG, externalSimModel) {
         ay = Number(pos.y);
         ok = Number.isFinite(ax) && Number.isFinite(ay);
       }
+      // Scenes return stage-relative points; the stage is offset only in the portrait phone band.
+      ax += band.offsetX;
+      ay += band.offsetY;
 
       if (!ok || ax < -30 || ax > W + 30 || ay < -30 || ay > H + 30) {
         node.chip.dataset.visible = "false";
@@ -739,58 +1034,131 @@ function directorRuntime(CONFIG, externalSimModel) {
     if (state.step < STEPS.length - 1) {
       seekStep(state.step + 1, { keepPlaying: true });
     } else {
+      state.ended = true;
       pausePlayback();
       setProgress(1);
     }
   }
 
+  function ensureAudioEl() {
+    if (!audioEl && typeof Audio === "function") {
+      try {
+        audioEl = new Audio();
+        if ("preload" in audioEl) audioEl.preload = "auto";
+      } catch {
+        audioEl = null;
+      }
+    }
+    return audioEl;
+  }
+
+  // A clip that does not start is shown, not hidden: the card says so, playback pauses, and the
+  // next tap on Play tries again. (The silent timer is only for a step with no clip, or sound off.)
+  function failNarration(errorName) {
+    clipToken += 1;
+    clipLive = false;
+    state.playing = false;
+    updatePlayUI();
+    setProgress(0);
+    setNarration("failed", String(errorName || "Error"));
+    scheduleLayout();
+  }
+
+  function mediaErrorName(el) {
+    const code = el?.error?.code;
+    return code === 4
+      ? "MEDIA_ERR_SRC_NOT_SUPPORTED"
+      : code === 3
+        ? "MEDIA_ERR_DECODE"
+        : code === 2
+          ? "MEDIA_ERR_NETWORK"
+          : code === 1
+            ? "MEDIA_ERR_ABORTED"
+            : "MediaError";
+  }
+
   function startCurrentStepMedia() {
     stopAudio();
     setProgress(0);
-    if (!state.playing) return;
+    if (!state.playing) {
+      if (state.narration.status !== "failed") setNarration("none");
+      return;
+    }
 
     const clip = getVoiceClip(state.step, state.variant);
     if (state.soundOn && clip && clip.audio) {
+      const el = ensureAudioEl();
+      if (!el) {
+        failNarration("NoAudioElement");
+        return;
+      }
       const src = String(clip.audio).startsWith("data:")
         ? clip.audio
         : `data:${clip.type || "audio/mpeg"};base64,${clip.audio}`;
-      const el = new Audio(src);
-      audioEl = el;
+      const token = clipToken;
+      clipLive = true;
+      setNarration("starting");
       el.onended = () => {
-        if (audioEl !== el) return;
+        if (token !== clipToken) return;
+        clipLive = false;
         setProgress(1);
         onStepMediaFinished();
       };
       el.onerror = () => {
-        if (audioEl !== el) return;
-        audioEl = null;
-        silentDuration = Number(clip.duration) || 5.5;
-        silentTimerStart = performance.now();
+        if (token !== clipToken) return;
+        failNarration(mediaErrorName(el));
       };
-      const p = el.play();
-      if (p && typeof p.catch === "function") {
-        p.catch(() => {
-          if (audioEl !== el) return;
-          audioEl = null;
-          silentDuration = Number(clip.duration) || 5.5;
-          silentTimerStart = performance.now();
-        });
+      // A pause the player did not cause (a phone call, another app) pauses the player. Browsers
+      // also fire "pause" just before "ended" when a clip finishes; that one is not a pause.
+      el.onpause = () => {
+        if (token !== clipToken || el.ended || !state.playing) return;
+        pausePlayback();
+      };
+      el.onplaying = () => {
+        if (token !== clipToken) return;
+        setNarration("playing");
+      };
+      el.src = src;
+      let p;
+      try {
+        p = el.play();
+      } catch (err) {
+        failNarration(err?.name || "Error");
+        return;
+      }
+      if (p && typeof p.then === "function") {
+        p.then(
+          () => {
+            if (token === clipToken) setNarration("playing");
+          },
+          (err) => {
+            if (token !== clipToken) return;
+            failNarration(err?.name || "Error");
+          },
+        );
+      } else {
+        setNarration("playing");
       }
       return;
     }
 
+    setNarration("silent");
     silentDuration = Number(clip?.duration) || 5.5;
     silentTimerStart = performance.now();
   }
 
   function startPlayback() {
     if (!STEPS.length) return;
-    if (state.step >= STEPS.length - 1 && !STEPS[state.step]?.tryOut) {
+    // Make the narration element inside this tap, so later clips may play without one (iOS).
+    if (VOICE) ensureAudioEl();
+    state.playing = true;
+    updatePlayUI();
+    // Restart from the first step only once the last step has finished; Play on the last step
+    // otherwise plays that step.
+    if (state.ended) {
       seekStep(0, { keepPlaying: true });
       return;
     }
-    state.playing = true;
-    updatePlayUI();
     startCurrentStepMedia();
   }
 
@@ -798,28 +1166,28 @@ function directorRuntime(CONFIG, externalSimModel) {
     state.playing = false;
     stopAudio();
     updatePlayUI();
+    if (state.narration.status !== "failed") setNarration("none");
   }
 
   // ---- Director State Mutations ----
   function seekStep(k, opts = {}) {
     if (!STEPS.length) return;
     const clamped = Math.max(0, Math.min(STEPS.length - 1, Number(k) || 0));
+    const stepChanged = clamped !== state.step;
     state.step = clamped;
+    state.ended = false;
     stepStartTime = performance.now();
     loggedStepErrors.clear();
     state.userTouched.clear();
+    if (stepChanged) {
+      state.challengeDismissed = false;
+      state.challengeExpanded = false;
+    }
 
     const step = STEPS[clamped];
-    const vObj = getVariantObj(state.variant);
-    const nextParams = { ...(vObj.defaults || {}), ...(step.sim || {}) };
-    // Preserve active non-default variant's distinguishing parameters across steps
-    if (VARIANTS.length > 1 && state.variant !== VARIANTS[0].name) {
-      for (const vk of variantKeys) {
-        if (vObj.defaults && vk in vObj.defaults) nextParams[vk] = vObj.defaults[vk];
-      }
-    }
-    state.params = nextParams;
+    state.params = stepParams(step, getVariantObj(state.variant));
 
+    if (state.narration.status === "failed") setNarration("none");
     if (!opts.keepPlaying) {
       pausePlayback();
       setProgress(0);
@@ -853,6 +1221,7 @@ function directorRuntime(CONFIG, externalSimModel) {
     recomputeSim(true);
     rebuildCalloutDom();
     layoutCallouts();
+    scheduleLayout();
 
     if (opts.keepPlaying) startCurrentStepMedia();
   }
@@ -861,12 +1230,15 @@ function directorRuntime(CONFIG, externalSimModel) {
     const vObj = VARIANTS.find((v) => v.name === name);
     if (!vObj) return;
     state.variant = vObj.name;
-    const next = { ...state.params };
-    for (const [k, val] of Object.entries(vObj.defaults || {})) {
-      if (variantKeys.has(k) || !state.userTouched.has(k)) next[k] = val;
+    // Same inputs as seeking this step under the new variant, then the inputs the learner touched
+    // (except the keys that tell the variants apart, which follow the variant).
+    const next = stepParams(STEPS[state.step], vObj);
+    for (const k of state.userTouched) {
+      if (!variantKeys.has(k) && k in state.params) next[k] = state.params[k];
     }
     state.params = next;
     syncVariantButtons();
+    updateVariantMenuLabel();
     syncSlidersFromParams();
     updateSubtitle();
     recomputeSim(true);
@@ -901,7 +1273,14 @@ function directorRuntime(CONFIG, externalSimModel) {
     if (tunePanel) tunePanel.hidden = !state.controlsOpen;
     if (tuneBtn) tuneBtn.setAttribute("aria-pressed", String(state.controlsOpen));
     document.body.dataset.controlsOpen = String(state.controlsOpen);
+    scheduleLayout();
     layoutCallouts();
+  }
+
+  function setCaptions(open) {
+    state.captionsCollapsed = !open;
+    updateSubtitle();
+    scheduleLayout();
   }
 
   function parseHash() {
@@ -949,15 +1328,74 @@ function directorRuntime(CONFIG, externalSimModel) {
     soundBtn.addEventListener("click", () => {
       state.soundOn = !state.soundOn;
       updateSoundUI();
-      if (!state.soundOn) stopAudio();
-      else if (state.playing) startCurrentStepMedia();
+      // Restart the step's media either way: with sound, its clip; without, its silent timer.
+      if (state.playing) startCurrentStepMedia();
+      else stopAudio();
     });
   }
 
   if (subtitleBtn) {
+    // A horizontal swipe on the narration card (at least 48 px, mostly sideways) changes the step;
+    // a tap toggles the card. The card takes touch-action: pan-y, so the browser keeps the
+    // horizontal drag for this handler instead of cancelling it.
+    let swipe = null;
+    let suppressClick = false;
+    subtitleBtn.addEventListener("pointerdown", (e) => {
+      swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    });
+    const endSwipe = (e) => {
+      if (!swipe || e.pointerId !== swipe.id) return;
+      const dx = e.clientX - swipe.x;
+      const dy = e.clientY - swipe.y;
+      swipe = null;
+      if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        suppressClick = true;
+        seekStep(state.step + (dx < 0 ? 1 : -1));
+      }
+    };
+    subtitleBtn.addEventListener("pointerup", endSwipe);
+    subtitleBtn.addEventListener("pointercancel", () => {
+      swipe = null;
+    });
     subtitleBtn.addEventListener("click", () => {
-      state.captionsCollapsed = !state.captionsCollapsed;
-      updateSubtitle();
+      if (suppressClick) {
+        suppressClick = false;
+        return;
+      }
+      setCaptions(state.captionsCollapsed);
+    });
+  }
+
+  if (telemetryEl) {
+    telemetryEl.addEventListener("click", () => {
+      if (state.layout === "desktop") return;
+      state.telemetryExpanded = !state.telemetryExpanded;
+      telemetryEl.dataset.expanded = String(state.telemetryExpanded);
+      scheduleLayout();
+    });
+  }
+
+  if (challengeEl) {
+    // On a phone the card is one row; tapping its head expands it in place.
+    const head = typeof challengeEl.querySelector === "function" ? challengeEl.querySelector(".sd-challenge-head") : null;
+    head?.addEventListener?.("click", () => {
+      if (state.layout === "desktop") return;
+      state.challengeExpanded = !state.challengeExpanded;
+      challengeEl.dataset.expanded = String(state.challengeExpanded);
+      scheduleLayout();
+    });
+  }
+
+  if (variantMenuBtn) {
+    variantMenuBtn.addEventListener("click", () => {
+      setVariantMenu(!state.variantMenuOpen);
+      scheduleLayout();
+    });
+    document.addEventListener?.("pointerdown", (e) => {
+      if (!state.variantMenuOpen) return;
+      const t = e.target;
+      if (variantMenuEl?.contains?.(t) || variantMenuBtn.contains?.(t)) return;
+      setVariantMenu(false);
     });
   }
 
@@ -1003,15 +1441,21 @@ function directorRuntime(CONFIG, externalSimModel) {
   }
 
   for (const btn of document.querySelectorAll(".sd-variant-btn")) {
-    btn.addEventListener("click", () => setVariant(btn.dataset.variant));
+    btn.addEventListener("click", () => {
+      setVariant(btn.dataset.variant);
+      if (state.variantMenuOpen) {
+        setVariantMenu(false);
+        scheduleLayout();
+      }
+    });
   }
 
   if (challengeBtn) {
     challengeBtn.addEventListener("click", () => {
       const currHas = Boolean(STEPS[state.step]?.tryOut);
       if (currHas && challengeEl) {
-        challengeEl.hidden = !challengeEl.hidden;
-        challengeBtn.setAttribute("aria-pressed", String(!challengeEl.hidden));
+        state.challengeDismissed = !state.challengeDismissed;
+        evaluateChallenge();
         return;
       }
       const nextIdx = STEPS.findIndex((s, i) => i >= state.step && s.tryOut);
@@ -1023,7 +1467,10 @@ function directorRuntime(CONFIG, externalSimModel) {
   if (continueBtn) {
     continueBtn.addEventListener("click", () => {
       if (state.step < STEPS.length - 1) seekStep(state.step + 1);
-      else if (challengeEl) challengeEl.hidden = true;
+      else {
+        state.challengeDismissed = true;
+        evaluateChallenge();
+      }
     });
   }
 
@@ -1052,14 +1499,12 @@ function directorRuntime(CONFIG, externalSimModel) {
   });
 
   window.addEventListener("resize", () => {
-    try {
-      controller?.resize?.();
-    } catch (err) {
-      console.error("[studio] resize threw:", err);
-      recordIssue("runtime", "resize", err);
-    }
-    layoutCallouts();
+    measureLayout();
   });
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => scheduleLayout());
+    for (const el of [query(".sd-top"), bottomEl]) if (el) observer.observe(el);
+  }
 
   window.addEventListener("hashchange", applyHash);
 
@@ -1079,6 +1524,9 @@ function directorRuntime(CONFIG, externalSimModel) {
   updateSoundUI();
   updatePlayUI();
   syncVariantButtons();
+  updateVariantMenuLabel();
+  // Size the stage band before mounting, so the scene starts in the layout it will be shown in.
+  measureLayout();
 
   if (globalThis.STUDIO_SCENE && typeof globalThis.STUDIO_SCENE.mount === "function" && canvas) {
     try {
@@ -1089,6 +1537,11 @@ function directorRuntime(CONFIG, externalSimModel) {
         params: { ...state.params },
         step: STEPS[state.step] || null,
         steps: STEPS,
+        // "portrait" | "landscape" on a phone (from the band's shape), else "desktop". A scene
+        // made with a phone view (phoneView) draws a portrait layout for "portrait" and may take
+        // later changes through its optional setLayout(layout).
+        layout: sceneLayout,
+        phoneView: Boolean(CONFIG.phoneView),
         simModel: runSim,
         getSize: () => ({
           width: canvas.clientWidth || window.innerWidth,
@@ -1116,6 +1569,7 @@ function directorRuntime(CONFIG, externalSimModel) {
   function tick(now) {
     const dt = Math.min(0.1, Math.max(0, (now - lastFrameTime) / 1000));
     lastFrameTime = now;
+    if (layoutDirty) measureLayout();
 
     const simFn = getSimFn();
     if (simFn && simFn.length >= 3) {
@@ -1134,9 +1588,11 @@ function directorRuntime(CONFIG, externalSimModel) {
     }
 
     if (state.playing) {
-      if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
-        setProgress(audioEl.currentTime / audioEl.duration);
-      } else if (!audioEl) {
+      if (clipLive) {
+        if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+          setProgress(audioEl.currentTime / audioEl.duration);
+        }
+      } else {
         const elapsed = (now - silentTimerStart) / 1000;
         setProgress(elapsed / Math.max(0.5, silentDuration));
         if (elapsed >= silentDuration) onStepMediaFinished();
@@ -1164,6 +1620,21 @@ function directorRuntime(CONFIG, externalSimModel) {
     setSim: (patch) => setSim(patch),
     setTheme: (t) => setTheme(t),
     toggleControls: (open) => toggleControls(open),
+    setCaptions: (open) => setCaptions(Boolean(open)),
+    // Per variant and step: the narration payload's pool index and media type (null for no clip).
+    narration: () => {
+      const out = {};
+      const names = VARIANTS.length ? VARIANTS.map((v) => v.name) : ["default"];
+      for (const name of names) {
+        out[name] = STEPS.map((_, k) => {
+          const clip = getVoiceClip(k, name);
+          return clip && clip.audio
+            ? { poolIndex: clip.poolIndex, type: clip.type || "audio/mpeg" }
+            : null;
+        });
+      }
+      return out;
+    },
     diagnostics: () => ({
       engineKind: controller?.engineKind ?? (document.querySelector?.(".ec-svg") ? "C" : "A"),
       registeredIds: typeof controller?.getRegisteredIds === "function" ? controller.getRegisteredIds() : null,
@@ -1191,9 +1662,14 @@ function directorRuntime(CONFIG, externalSimModel) {
       variant: state.variant,
       theme: state.theme,
       playing: state.playing,
+      ended: state.ended,
+      // status: "none" | "starting" | "playing" | "silent" (no clip, or sound off) | "failed"
+      narration: { ...state.narration },
       soundOn: state.soundOn,
       controlsOpen: state.controlsOpen,
       captionsOpen: !state.captionsCollapsed,
+      layout: state.layout,
+      sceneLayout,
       params: { ...state.params },
       sim: state.simOut,
       telemetry: state.telemetrySnapshot.slice(),
@@ -1219,7 +1695,10 @@ function directorRuntime(CONFIG, externalSimModel) {
  * @param {{ id: string, label: string, min: number, max: number, step?: number, unit?: string }[]} [o.controls]
  * @param {object[]} [o.steps]
  * @param {{ id: string, label: string, formatSrc?: string|Function }[]} [o.telemetry]
- * @param {object|null} [o.voice]
+ * @param {object|null} [o.voice] narration; each distinct clip is stored once in the page
+ * @param {boolean} [o.phoneView=false] the lesson was made with a phone view: its scene draws a
+ *   portrait layout when the player passes `layout: "portrait"`, and the QA gate holds its labels
+ *   to a minimum size at phone width. Without it, a phone shows the desktop layout.
  * @param {string} [o.modelSrc]
  * @param {string} [o.engineBundle]
  */
@@ -1244,7 +1723,9 @@ export function studioPage(o = {}) {
     controls,
     steps,
     telemetry,
-    voice: o.voice ?? null,
+    phoneView: o.phoneView === true,
+    // Keep `voice` the last key: tools that strip narration from a page rely on it.
+    voice: normalizeVoice(o.voice),
   };
 
   const stepPillsHtml = steps
@@ -1254,8 +1735,13 @@ export function studioPage(o = {}) {
     )
     .join("");
 
+  // On a phone the variant buttons move into an anchored menu opened by #sd-variant-menu-btn
+  // (hidden on desktop); the buttons themselves keep their class and data-variant.
+  const variantMenuBtnHtml = variants.length
+    ? `<button type="button" class="sd-btn sd-variant-menu-btn" id="sd-variant-menu-btn" aria-haspopup="true" aria-expanded="false" aria-controls="sd-variant-menu" aria-label="What-if presets"><span class="sd-variant-menu-label" id="sd-variant-menu-label">${esc(variants[0].label)}</span>${ICONS.chevron}</button>`
+    : "";
   const variantsHtml = variants.length
-    ? `<div class="sd-divider" aria-hidden="true"></div><div class="sd-variants" role="group" aria-label="What-if presets">${variants
+    ? `<div class="sd-divider" aria-hidden="true"></div>${variantMenuBtnHtml}<div class="sd-variants" role="group" aria-label="What-if presets">${variants
         .map(
           (v, i) =>
             `<button type="button" class="sd-variant-btn" data-variant="${esc(v.name)}" aria-pressed="${i === 0}">${esc(v.label)}</button>`,
@@ -1275,7 +1761,7 @@ export function studioPage(o = {}) {
     : "";
 
   const challengeToggleHtml = hasAnyChallenge
-    ? `<button type="button" class="sd-btn sd-btn-toggle" id="sd-challenge-btn" aria-pressed="false" aria-controls="sd-challenge"><span>Challenge</span></button>`
+    ? `<button type="button" class="sd-btn sd-btn-toggle" id="sd-challenge-btn" aria-pressed="false" aria-controls="sd-challenge" aria-label="Challenge">${ICONS.challenge}<span>Challenge</span></button>`
     : "";
 
   const extrasDivider = controls.length || hasAnyChallenge ? `<div class="sd-divider" aria-hidden="true"></div>` : "";
@@ -1286,7 +1772,7 @@ export function studioPage(o = {}) {
 <html lang="en" data-theme="${themeDefault}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>${esc(title)}</title>
 <style>
 ${directorCss()}
@@ -1306,6 +1792,7 @@ ${directorCss()}
       <h1 class="sd-title">${esc(title)}</h1>
       ${about ? `<p class="sd-about">${esc(about)}</p>` : ""}
       ${hint ? `<span class="sd-hint">${esc(hint)}</span>` : ""}
+      <p class="sd-phone-hint" id="sd-phone-hint"></p>
     </div>
     <nav class="sd-steps" id="sd-steps" aria-label="Story steps">${stepPillsHtml}</nav>
     <div class="sd-right">
@@ -1317,7 +1804,8 @@ ${directorCss()}
     </div>
   </header>
 
-  <aside class="sd-challenge" id="sd-challenge" data-verified="false" aria-live="polite" hidden>
+  <div class="sd-bottom" id="sd-bottom">
+  <aside class="sd-challenge" id="sd-challenge" data-verified="false" data-expanded="false" aria-live="polite" hidden>
     <div class="sd-challenge-head">
       <span class="sd-challenge-kicker">Now you try</span>
       <span class="sd-challenge-badge">✓ Verified</span>
@@ -1330,9 +1818,11 @@ ${directorCss()}
   </aside>
 
   <div class="sd-subtitle-wrap">
-    <button type="button" class="sd-subtitle" id="sd-subtitle" data-collapsed="false" aria-pressed="true" title="Click to toggle captions">
+    <button type="button" class="sd-subtitle" id="sd-subtitle" data-collapsed="false" data-state="expanded" aria-pressed="true" title="Click to toggle captions">
+      <span class="sd-narration-msg" id="sd-narration-msg"></span>
       <span class="sd-subtitle-text" id="sd-subtitle-text"></span>
       <span class="sd-subtitle-cc">CC</span>
+      ${ICONS.chevron}
       <span class="sd-sub-progress" aria-hidden="true"><i id="sd-sub-progress-fill"></i></span>
     </button>
   </div>
@@ -1353,6 +1843,8 @@ ${directorCss()}
       <button type="button" class="sd-btn sd-btn-icon" id="sd-reset-btn" aria-label="Reset camera view" title="Reset view">${ICONS.reset}</button>
     </div>
   </footer>
+  </div>
+  ${variants.length ? `<div class="sd-variant-menu" id="sd-variant-menu" hidden></div>` : ""}
 
 <script>
 ${cleanedModel}
