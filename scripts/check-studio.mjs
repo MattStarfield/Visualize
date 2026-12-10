@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 // Automated Headless Chrome Visual QA & Strict Content Correctness Gate for Studio pages.
 //
-//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]
+//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]
+//
+// --nav-timeout is how long each page load may take, in milliseconds (default 20000); 0 is refused,
+// although Puppeteer would read it as no limit.
 //
 // Exits 0 with "studio: passed" when every invariant holds, or exits 1 listing every failure.
 
@@ -334,11 +337,29 @@ export function parseStudioConfigFromHtml(html) {
   return null;
 }
 
+// A software renderer can take longer than 20 s to load a heavy 3D page, so the limit is a flag.
+export const DEFAULT_NAV_TIMEOUT_MS = 20000;
+// Node timers overflow above 2^31 - 1 ms and would then fire at once.
+const MAX_NAV_TIMEOUT_MS = 2147483647;
+
+// The digits test comes before the range test, because Number() also accepts "1e3", "0x10" and "45.0".
+export function parseNavTimeout(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  const ms = /^[0-9]+$/.test(text) ? Number(text) : NaN;
+  if (!(ms >= 1 && ms <= MAX_NAV_TIMEOUT_MS)) {
+    throw new Error(
+      `--nav-timeout needs a whole number of milliseconds from 1 to ${MAX_NAV_TIMEOUT_MS}, not "${text}"`,
+    );
+  }
+  return ms;
+}
+
 export function parseArgs(argv) {
   let file = null;
   let shotsDir = null;
   let fast = false;
   let allSteps = false;
+  let navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--shots") {
@@ -347,16 +368,25 @@ export function parseArgs(argv) {
       fast = true;
     } else if (arg === "--all-steps") {
       allSteps = true;
+    } else if (arg === "--nav-timeout") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error("--nav-timeout needs a value in milliseconds");
+      }
+      navTimeoutMs = parseNavTimeout(value);
+      i++;
+    } else if (arg.startsWith("--nav-timeout=")) {
+      navTimeoutMs = parseNavTimeout(arg.slice("--nav-timeout=".length));
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
+        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]",
       );
       process.exit(0);
     } else if (!arg.startsWith("--") && !file) {
       file = arg;
     }
   }
-  return { file, shotsDir, fast, allSteps };
+  return { file, shotsDir, fast, allSteps, navTimeoutMs };
 }
 
 async function launchStudioChrome() {
@@ -480,7 +510,7 @@ async function restoreInitialState(page, defaultVariant) {
   await settleFrames(page, 4);
 }
 
-async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig }) {
+async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS }) {
   const failures = [];
   const savedShots = [];
   let stepCount = 0;
@@ -513,7 +543,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
   await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 2 });
 
   try {
-    await page.goto(url, { waitUntil: "load", timeout: 20000 });
+    await page.goto(url, { waitUntil: "load", timeout: navTimeoutMs });
     await page.waitForFunction(() => Boolean(window.__studio), { timeout: 6000 }).catch(() => {});
     await page.evaluate(() => document.fonts?.ready).catch(() => {});
     // Captions start off for viewers, but QA checks the busiest screen: open them, so the callout
@@ -1006,10 +1036,10 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
 }
 
 async function main() {
-  const { file, shotsDir, fast, allSteps } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, navTimeoutMs } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
-      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
+      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]",
     );
     process.exit(1);
   }
@@ -1044,6 +1074,7 @@ async function main() {
         shotsDir: i === 0 && shotsDir ? resolve(shotsDir) : null,
         allSteps: i === 0 && allSteps,
         parsedConfig,
+        navTimeoutMs,
       });
       allFailures.push(...res.failures);
       if (i === 0) {
