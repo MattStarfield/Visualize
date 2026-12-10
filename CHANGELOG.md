@@ -2,6 +2,18 @@
 
 One version covers the kit and the skill (`package.json` `version` and `SKILL.md` `metadata.version` move together). Each entry names the failure that caused it, so the reason for a rule is never lost.
 
+## [Unreleased] — Phone layouts and narration that plays everywhere
+
+Lessons were desktop-first: at 393 × 852 four dock controls sat off-screen, the title ran into the telemetry, and diagram labels shrank to 3–6 px. Narration was AAC, which one widely used headless Chromium build cannot play; clips were stored once per variant, so a four-variant lesson passed 8 MB; the speech model silently cut off any step longer than its token limit; Play on a last step without a challenge jumped to step 1 without playing; and a clip that failed to start was replaced by a silent timer. Clicking a variant also re-applied defaults the variants share, undoing the step's own inputs.
+
+- **Phone layouts (`src/studio/director.css`, `director.mjs`):** portrait and landscape-phone layouts, a stage band with a `layout` hint and optional scene `setLayout`, a variant menu, a collapsible narration card with swipe, 32 px tap targets, `100dvh`, safe areas, and a phone hint shown only on touch screens. Desktop layout unchanged.
+- **Phone view (`studioPage({ phoneView })`):** a lesson may draw a portrait layout; the gate holds its labels to 8 px at 393 × 852.
+- **Pinch zoom (`src/studio/engine-c.ts`):** pointer tracking, two-finger pinch about the midpoint, `pointercancel`, a zoom ceiling that lets the smallest label reach 11 px, and a wheel-zoom focal fix.
+- **Narration (`scripts/studio-voice.mjs`):** MP3 at 48 kb/s mono; one sentence at a time with a token check that fails instead of cutting off; no silent WAV fallback (`--allow-wav`).
+- **Playback (`director.mjs`):** each distinct clip stored once; one reused audio element; a failed start is shown and pauses; Play on the last step plays it.
+- **Variant clicks (`director.mjs`):** a click keeps the step's own inputs.
+- **Gate (`scripts/check-studio.mjs`):** phone viewports, Play on every step with real clicks, payload decode, variant-click equality, an 8 MiB page cap; `STUDIO_CONFIG` read through `scripts/lib/studio-config.mjs`; fixtures in `test/fixtures/`.
+
 ## [3.2.0] (2026-12-02) — Real-World Reference Grounding & Adversarial Fresh-Context Verifiers
 
 Building a complex aerospace cutaway (`raptor-engine`) exposed a **Geometry–Physics Crack** in v3.1: without a mandatory reference-grounding step, the builder defaulted to a tidy symmetric textbook schematic instead of the real asymmetric hardware layout; Verifier 1 audited `model.mjs` and text without seeing the PNG screenshots, while Verifier 2 audited only design hygiene (silhouettes, overlaps, contrast) without checking real-world engineering anatomy. 3.2.0 closes that gap permanently across the skill, review harness, and QA manuals.

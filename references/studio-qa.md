@@ -81,6 +81,16 @@ node <dir>/build.mjs && node scripts/check-studio.mjs dist/<slug>.html --shots <
 
 ---
 
+### Phone, narration and variant checks in the gate
+
+`check-studio.mjs` audits 1440 × 900, 1280 × 800, 393 × 852 and 852 × 393 (the phone sizes as touch screens); `--fast` audits 1440 × 900 and 393 × 852. Besides the per-step checks above:
+
+- **Phone controls and overlap.** At the phone sizes, on every step and with Tune open, the narration card collapsed and expanded, and the variant menu open: every control (prev, play, next, the variant menu, Tune, Challenge, Reset, theme, sound, each step pill) is inside the viewport and at least 32 × 32, and title, telemetry, step strip, narration card, challenge, Tune, variant menu and dock do not overlap. A swipe on the narration card changes the step, and the phone hint matches the lesson and the orientation. The rendered-callout checks run at phone sizes on 2D pages only.
+- **Label floor.** For a lesson made with a phone view (`phoneView: true`), every rendered diagram label at 393 × 852 is at least 8 px (font size × screen scale), and every step shows at least one label.
+- **Narration.** Once per run, the gate clicks each step's button and then Play, as a learner does (a `play()` no click started is refused). A step whose clip has not started within 4 s fails (`narration step <k>: clip did not start (…) in <browser>`). Every narration payload no step reaches by default must load.
+- **Variant clicks** (full mode). For each step and variant, the inputs after seeking the step and clicking the variant must equal those after seeking the step under that variant. The gate also prints which single variant clicks complete each challenge in learner order.
+- **Page size.** A page over 8 MiB fails.
+
 ## Stage 4 — MANDATORY 2 Parallel Fresh-Context Final Verifiers (Zero Self-Review)
 
 > **HARD RULE:** The Builder MUST NEVER self-review. After Stage 3 exits `0`, generate the verifier briefs and dispatch **both** fresh-context, read-only verifiers **in parallel** before recording voiceover.
