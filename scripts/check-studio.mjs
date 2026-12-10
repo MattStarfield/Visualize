@@ -848,28 +848,31 @@ async function auditNarrationStart(page, vp, stepCount, ua, hasClips) {
     await page.click("#sd-play");
     const res = await page
       .waitForFunction(
-        (since) => {
+        ({ since, step }) => {
           const st = window.__studio.state();
+          // The clip must be this step's: a player that jumps elsewhere and plays that clip fails.
+          if (st.step !== step) return false;
           if (st.narration?.status === "playing") return { started: true };
           if (st.narration?.status === "failed") return { started: false, status: "failed", error: st.narration.error };
           if (window.__studioQaPlays.some((p) => p.t >= since && p.ok === true)) return { started: true };
           return false;
         },
         { timeout: 4000, polling: 50 },
-        t0,
+        { since: t0, step: k },
       )
       .then((h) => h.jsonValue())
       .catch(() => null);
-    const detail = res ?? (await page.evaluate((since) => {
+    const detail = res ?? (await page.evaluate(({ since, step }) => {
       const st = window.__studio.state();
       const plays = window.__studioQaPlays.filter((p) => p.t >= since);
+      const status = st.narration?.status ?? (plays.length ? "play() did not resolve" : "no play() call");
       return {
         started: false,
-        status: st.narration?.status ?? (plays.length ? "play() did not resolve" : "no play() call"),
+        status: st.step === step ? status : `${status}, on step ${st.step}`,
         error: st.narration?.error ?? plays.at(-1)?.error ?? null,
         currentStep: st.step,
       };
-    }, t0));
+    }, { since: t0, step: k }));
     results.push({ step: k, hasClip: Boolean(hasClips[k]), ...detail });
     if (await page.evaluate(() => window.__studio.state().playing)) await page.click("#sd-play");
   }

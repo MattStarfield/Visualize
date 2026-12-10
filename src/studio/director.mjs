@@ -339,8 +339,12 @@ function directorRuntime(CONFIG, externalSimModel) {
   // One narration element, created inside the first Play tap and reused for every clip: iOS Safari
   // lets an element play without a tap only after a tap has played it once.
   let audioEl = null;
+  let audioPrimed = false;
   let clipToken = 0;
   let clipLive = false;
+  // 0.1 s of silence (MP3). Played inside the Play tap when that tap does not start a clip, because iOS
+  // Safari unlocks an element only by a play() made during a tap, not by creating it.
+  const SILENT_MP3 = "data:audio/mpeg;base64,SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYxLjcuMTAwAAAAAAAAAAAAAAD/84TAAAAAAAAAAAAASW5mbwAAAA8AAAAFAAABOACxsbGxsbGxsbGxsbGxsbGxsbGxxMTExMTExMTExMTExMTExMTExMTY2NjY2NjY2NjY2NjY2NjY2NjY2Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs//////////////////////////8AAAAATGF2YzYxLjE5AAAAAAAAAAAAAAAAJARQAAAAAAAAATg/aDCJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8xTEAAAAA0gAAAAATEFNRTMuMTAwVVX/8xTECwAAA0gAAAAAVVVVVVVVVVVVVVX/8xTEFgAAA0gAAAAAVVVVVVVVVVVVVVX/8xTEIQAAA0gAAAAAVVVVVVVVVVVVVVX/8xTELAAAA0gAAAAAVVVVVVVVVVVVVVU=";
   let silentTimerStart = 0;
   let silentDuration = 5.5;
   let lastFrameTime = performance.now();
@@ -421,7 +425,9 @@ function directorRuntime(CONFIG, externalSimModel) {
   }
 
   // Stops the reused narration element without replacing it, so iOS keeps the playback the first
-  // Play tap unlocked. Bumping clipToken first makes the element's pending events stale.
+  // Play tap unlocked. Bumping clipToken first makes the element's pending events stale; load() also
+  // drops the media events already queued on the element (the HTML media load algorithm does), so the
+  // "pause" this stop causes never reaches the next clip's handlers.
   function stopAudio() {
     clipToken += 1;
     clipLive = false;
@@ -595,7 +601,10 @@ function directorRuntime(CONFIG, externalSimModel) {
       console.error("[studio] resize threw:", err);
       recordIssue("runtime", "resize", err);
     }
-    const hint = sceneLayoutHint();
+    // Tune and an expanded challenge shrink the band only while open; keep the scene's layout (and the
+    // learner's pinch and pan) until they close.
+    const transientPanel = state.controlsOpen || state.challengeExpanded;
+    const hint = transientPanel && sceneLayout !== null ? sceneLayout : sceneLayoutHint();
     if (hint !== sceneLayout) {
       const mounted = sceneLayout !== null;
       sceneLayout = hint;
@@ -1134,7 +1143,9 @@ function directorRuntime(CONFIG, externalSimModel) {
         if (token !== clipToken) return;
         setNarration("playing");
       };
+      el.muted = false;
       el.src = src;
+      audioPrimed = true;
       let p;
       try {
         p = el.play();
@@ -1163,10 +1174,34 @@ function directorRuntime(CONFIG, externalSimModel) {
     silentTimerStart = performance.now();
   }
 
+  // Plays the silent primer on the narration element inside a tap that will not start a clip itself
+  // (a step with no clip, or sound off), so later clips may start without a tap on iOS.
+  function primeAudio(el) {
+    audioPrimed = true;
+    const token = ++clipToken;
+    try {
+      el.muted = false;
+      el.src = SILENT_MP3;
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        p.then(
+          () => {
+            if (token === clipToken) stopAudio();
+          },
+          () => {},
+        );
+      }
+    } catch {}
+  }
+
   function startPlayback() {
     if (!STEPS.length) return;
-    // Make the narration element inside this tap, so later clips may play without one (iOS).
-    if (VOICE) ensureAudioEl();
+    // Make the narration element inside this tap, and play it once in the tap (iOS unlocks it then).
+    if (VOICE) {
+      const el = ensureAudioEl();
+      const clip = getVoiceClip(state.ended ? 0 : state.step, state.variant);
+      if (el && !audioPrimed && !(state.soundOn && clip && clip.audio)) primeAudio(el);
+    }
     state.playing = true;
     updatePlayUI();
     // Restart from the first step only once the last step has finished; Play on the last step
@@ -1357,6 +1392,8 @@ function directorRuntime(CONFIG, externalSimModel) {
     let swipe = null;
     let suppressClick = false;
     subtitleBtn.addEventListener("pointerdown", (e) => {
+      // Touch browsers fire no click after a drag, so a swipe's suppression must not outlive it.
+      suppressClick = false;
       swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
     });
     const endSwipe = (e) => {

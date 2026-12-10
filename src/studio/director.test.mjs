@@ -743,7 +743,10 @@ test("a step with no clip, or sound off, runs the silent timer", async () => {
   rt.click("sd-play");
   await flush();
   assert.equal(rt.api.state().narration.status, "silent");
-  assert.equal(FakeAudio.plays.length, 0);
+  // The only play() in the tap is the silent primer (iOS unlocks the element by a play() in a tap).
+  assert.equal(FakeAudio.plays.length, 1);
+  assert.match(FakeAudio.plays[0], /^data:audio\/mpeg;base64,/);
+  assert.notEqual(FakeAudio.plays[0], "data:audio/mpeg;base64,QUFB");
   rt.stepFrame(16);
   rt.stepFrame(6000);
   assert.equal(rt.api.currentStep, 1, "the silent timer advances after the step's duration");
@@ -843,4 +846,35 @@ test("setCaptions sets the narration card state", () => {
   assert.equal(rt.api.state().captionsOpen, false);
   rt.api.setCaptions(true);
   assert.equal(rt.el("sd-subtitle").dataset.state, "expanded");
+});
+
+test("the silent primer plays only once, and not when the tap starts a clip", async () => {
+  const FakeAudio = makeFakeAudio();
+  const rt = runRuntime(playbackSpec(), { Audio: FakeAudio });
+  rt.click("sd-play");
+  await flush();
+  assert.deepEqual([...FakeAudio.plays], ["data:audio/mpeg;base64,QUFB"], "a clip played in the tap needs no primer");
+  rt.click("sd-play"); // pause
+  rt.api.seekStep(1);
+  rt.click("sd-play");
+  await flush();
+  assert.equal(FakeAudio.plays.length, 2);
+  assert.equal(FakeAudio.plays[1], "data:audio/mpeg;base64,QkJC");
+});
+
+test("a swipe on the narration card changes the step and does not swallow the next tap", () => {
+  const rt = runRuntime(playbackSpec());
+  const card = rt.el("sd-subtitle");
+  rt.api.setCaptions(false);
+  card.fire("pointerdown", { pointerId: 1, clientX: 220, clientY: 10 });
+  card.fire("pointerup", { pointerId: 1, clientX: 90, clientY: 14 });
+  assert.equal(rt.api.currentStep, 1, "a 130 px swipe left moves to the next step");
+  // Touch browsers fire no click after a drag; the next tap must still toggle the card.
+  card.fire("pointerdown", { pointerId: 2, clientX: 150, clientY: 10 });
+  card.fire("pointerup", { pointerId: 2, clientX: 151, clientY: 10 });
+  card.fire("click", {});
+  assert.equal(rt.api.state().captionsOpen, true);
+  card.fire("pointerdown", { pointerId: 3, clientX: 90, clientY: 10 });
+  card.fire("pointerup", { pointerId: 3, clientX: 220, clientY: 12 });
+  assert.equal(rt.api.currentStep, 0, "a swipe right moves back");
 });
