@@ -5,10 +5,15 @@
 //   node scripts/studio-voice.mjs --from-html <dist/page.html> --out <folder>/voice.json [--voice af_heart] [--speed 0.95]
 //
 // Extracts STUDIO_CONFIG steps & variants (or reads a JSON file), synthesizes every step's
-// narration offline with kokoro-js (applying spoken-text normalization for TTS while keeping
-// original crisp subtitle text in voice.json), encodes to compact AAC m4a (with WAV fallback),
-// and writes:
+// narration offline with kokoro-js one sentence at a time (applying spoken-text normalization for
+// TTS while keeping original crisp subtitle text in voice.json), encodes each clip as MP3 (48 kb/s,
+// mono) with ffmpeg, and writes:
 //   { voice, variants: { [name]: [{ duration, type, audio, text }] } }
+//
+// The speech model drops whatever is past its token limit without a message, so every sentence is
+// counted first: one over the limit is split at its clauses, and the run fails (naming the step) if a
+// clause is still too long. Without ffmpeg on macOS it writes AAC with afconvert; with neither it
+// fails unless --allow-wav is given.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +34,7 @@ function parseArgs(argv) {
   let outPath = null;
   let voice = "af_heart";
   let speed = 0.95;
+  let allowWav = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -36,12 +42,13 @@ function parseArgs(argv) {
     else if (arg === "--out") outPath = argv[++i] ?? null;
     else if (arg === "--voice") voice = argv[++i] ?? voice;
     else if (arg === "--speed") speed = Number(argv[++i] ?? speed);
+    else if (arg === "--allow-wav") allowWav = true;
     else if (arg === "-h" || arg === "--help") {
       console.log(
         [
           "Usage:",
-          "  node scripts/studio-voice.mjs <steps-or-config.json> --out <voice.json> [--voice af_heart] [--speed 0.95]",
-          "  node scripts/studio-voice.mjs --from-html <dist/page.html> --out <folder>/voice.json [--voice af_heart] [--speed 0.95]",
+          "  node scripts/studio-voice.mjs <steps-or-config.json> --out <voice.json> [--voice af_heart] [--speed 0.95] [--allow-wav]",
+          "  node scripts/studio-voice.mjs --from-html <dist/page.html> --out <folder>/voice.json [--voice af_heart] [--speed 0.95] [--allow-wav]",
         ].join("\n"),
       );
       process.exit(0);
@@ -49,7 +56,14 @@ function parseArgs(argv) {
       inputJson = arg;
     }
   }
-  return { inputJson, fromHtml, outPath, voice, speed: Number.isFinite(speed) && speed > 0 ? speed : 0.95 };
+  return {
+    inputJson,
+    fromHtml,
+    outPath,
+    voice,
+    speed: Number.isFinite(speed) && speed > 0 ? speed : 0.95,
+    allowWav,
+  };
 }
 
 /**
@@ -216,43 +230,178 @@ function encodeFloatPcmToWav(samples, rate) {
   return wav;
 }
 
-function encodeWavCompact(wav, tag) {
+/**
+ * Encodes a WAV buffer for the page. MP3 (48 kb/s, mono) through ffmpeg plays in every browser;
+ * without ffmpeg, macOS's afconvert writes AAC; with neither the call throws, unless `allowWav`.
+ * Returns { encoded, type, format }. `exec` and `readFile` are injectable for tests.
+ */
+export function encodeWavCompact(wav, tag, { allowWav = false, exec = execFileSync, readFile = readFileSync } = {}) {
   const base = join(tmpdir(), `studio-voice-${process.pid}-${Date.now()}-${tag}`);
   const wavPath = `${base}.wav`;
+  const mp3Path = `${base}.mp3`;
   const m4aPath = `${base}.m4a`;
   try {
     writeFileSync(wavPath, wav);
     try {
-      execFileSync("afconvert", ["-f", "m4af", "-d", "aac", "-b", "64000", wavPath, m4aPath], {
-        stdio: "ignore",
-      });
-      return { encoded: readFileSync(m4aPath), type: "audio/mp4" };
+      exec(
+        "ffmpeg",
+        ["-y", "-loglevel", "error", "-i", wavPath, "-c:a", "libmp3lame", "-b:a", "48k", "-ac", "1", mp3Path],
+        { stdio: "ignore" },
+      );
+      return { encoded: readFile(mp3Path), type: "audio/mpeg", format: "mp3" };
     } catch {
-      try {
-        execFileSync(
-          "ffmpeg",
-          ["-y", "-loglevel", "error", "-i", wavPath, "-c:a", "aac", "-b:a", "64k", m4aPath],
-          { stdio: "ignore" },
-        );
-        return { encoded: readFileSync(m4aPath), type: "audio/mp4" };
-      } catch {
-        return { encoded: wav, type: "audio/wav" };
-      }
+      // No ffmpeg, or an ffmpeg without libmp3lame.
     }
+    try {
+      exec("afconvert", ["-f", "m4af", "-d", "aac", "-b", "64000", wavPath, m4aPath], { stdio: "ignore" });
+      return { encoded: readFile(m4aPath), type: "audio/mp4", format: "aac" };
+    } catch {
+      // Not macOS.
+    }
+    if (allowWav) return { encoded: wav, type: "audio/wav", format: "wav" };
+    throw new Error(
+      "no MP3 encoder: install ffmpeg with libmp3lame (on macOS, afconvert writes AAC instead), or pass --allow-wav to write uncompressed WAV",
+    );
   } finally {
     rmSync(wavPath, { force: true });
+    rmSync(mp3Path, { force: true });
     rmSync(m4aPath, { force: true });
   }
 }
 
-async function synthesizeClip(tts, rawNarration, { voice, speed, tag }) {
+/**
+ * Splits narration into sentences with kokoro-js's own splitter. Its synchronous iterator flushes
+ * the buffer, so the last sentence is kept (its async stream never yields the last one).
+ */
+export function splitSentences(text, TextSplitterStream) {
+  const splitter = new TextSplitterStream();
+  splitter.push(String(text ?? ""));
+  return [...splitter].map((p) => p.trim()).filter(Boolean);
+}
+
+/** Splits a sentence after its clause punctuation (; : , and dashes), keeping the punctuation. */
+export function splitClauses(sentence) {
+  return String(sentence)
+    .split(/(?<=[;:,\u2014\u2013])\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+export class TokenLimitError extends Error {
+  constructor(label, count, max) {
+    super(
+      `${label}: a piece of narration is ${count} tokens, over the speech model's limit of ${max} (it would be cut off); write shorter sentences`,
+    );
+    this.name = "TokenLimitError";
+    this.count = count;
+    this.max = max;
+  }
+}
+
+/**
+ * Returns the pieces to synthesize, each within `maxTokens`: a sentence that is over is split at its
+ * clauses, and neighbouring clauses are joined again while they fit. Throws TokenLimitError (naming
+ * `label`) when a single clause is still over. `countTokens(text)` returns a piece's token count.
+ */
+export async function fitPiecesToTokenLimit(sentences, countTokens, maxTokens, label = "narration") {
+  const pieces = [];
+  const counts = [];
+  for (const sentence of sentences) {
+    const whole = await countTokens(sentence);
+    if (whole <= maxTokens) {
+      pieces.push(sentence);
+      counts.push(whole);
+      continue;
+    }
+    let current = null;
+    let currentCount = 0;
+    for (const clause of splitClauses(sentence)) {
+      const alone = await countTokens(clause);
+      if (alone > maxTokens) throw new TokenLimitError(label, alone, maxTokens);
+      if (current !== null) {
+        const joined = `${current} ${clause}`;
+        const joinedCount = await countTokens(joined);
+        if (joinedCount <= maxTokens) {
+          current = joined;
+          currentCount = joinedCount;
+          continue;
+        }
+        pieces.push(current);
+        counts.push(currentCount);
+      }
+      current = clause;
+      currentCount = alone;
+    }
+    if (current !== null) {
+      pieces.push(current);
+      counts.push(currentCount);
+    }
+  }
+  return { pieces, counts };
+}
+
+const COUNT_ONLY = Symbol("count-only");
+
+/**
+ * Counts the tokens the speech model would get for `text`, including its two markers. kokoro-js's
+ * generate() phonemizes the text and then calls its tokenizer with truncation on; this wraps that
+ * tokenizer for one call, reads the untruncated count and stops before the model runs.
+ */
+export async function countSpeechTokens(tts, text, voice) {
+  const real = tts.tokenizer;
+  let count = null;
+  tts.tokenizer = new Proxy(real, {
+    apply(target, thisArg, args) {
+      const out = Reflect.apply(target, thisArg, [args[0], { ...(args[1] || {}), truncation: false }]);
+      count = Number(out?.input_ids?.dims?.at?.(-1));
+      throw COUNT_ONLY;
+    },
+  });
+  try {
+    await tts.generate(text, { voice });
+  } catch (err) {
+    if (err !== COUNT_ONLY) throw err;
+  } finally {
+    tts.tokenizer = real;
+  }
+  if (!Number.isFinite(count)) throw new Error("could not count the speech model's tokens");
+  return count;
+}
+
+/** The speech model's token limit (two markers included), read from its tokenizer. */
+export function speechTokenLimit(tts) {
+  const max = Number(tts?.tokenizer?.model_max_length);
+  return Number.isFinite(max) && max > 0 && max < 1e6 ? max : 512;
+}
+
+async function synthesizeClip(tts, rawNarration, { voice, speed, tag, label, maxTokens, allowWav, TextSplitterStream }) {
   const displayText = normalizeDisplayText(rawNarration);
   const spokenText = normalizeSpokenText(rawNarration);
   if (!spokenText) return null;
 
-  const generated = await tts.generate(spokenText, { voice, speed });
-  const rate = generated.sampling_rate;
-  const x = generated.audio;
+  // One sentence at a time, each counted first, so nothing is cut off at the model's token limit.
+  const { pieces } = await fitPiecesToTokenLimit(
+    splitSentences(spokenText, TextSplitterStream),
+    (text) => countSpeechTokens(tts, text, voice),
+    maxTokens,
+    label,
+  );
+  const chunks = [];
+  let rate = 24000;
+  for (const piece of pieces) {
+    const generated = await tts.generate(piece, { voice, speed });
+    rate = generated.sampling_rate;
+    chunks.push(generated.audio);
+  }
+  const gap = Math.round(0.15 * rate);
+  const total = chunks.reduce((sum, c) => sum + c.length, 0) + gap * Math.max(0, chunks.length - 1);
+  const x = new Float32Array(total);
+  let at = 0;
+  chunks.forEach((c, i) => {
+    if (i > 0) at += gap;
+    x.set(c, at);
+    at += c.length;
+  });
 
   const lead = Math.round(0.15 * rate);
   const tail = Math.round(0.35 * rate);
@@ -267,13 +416,17 @@ async function synthesizeClip(tts, rawNarration, { voice, speed, tag }) {
 
   const duration = Number((all.length / rate).toFixed(3));
   const wav = encodeFloatPcmToWav(all, rate);
-  const { encoded, type } = encodeWavCompact(wav, tag);
+  const { encoded, type, format } = encodeWavCompact(wav, tag, { allowWav });
 
   return {
-    duration,
-    type,
-    audio: encoded.toString("base64"),
-    text: displayText,
+    clip: {
+      duration,
+      type,
+      audio: encoded.toString("base64"),
+      text: displayText,
+    },
+    format,
+    pieces: pieces.length,
   };
 }
 
@@ -306,8 +459,9 @@ async function main() {
   const variantSteps = resolveVariantSteps(config);
 
   let KokoroTTS;
+  let TextSplitterStream;
   try {
-    ({ KokoroTTS } = await import("kokoro-js"));
+    ({ KokoroTTS, TextSplitterStream } = await import("kokoro-js"));
   } catch {
     console.error("studio-voice: kokoro-js is not installed. Run `pnpm install` in the repo root.");
     process.exit(1);
@@ -318,8 +472,10 @@ async function main() {
     device: "cpu",
   });
 
+  const maxTokens = speechTokenLimit(tts);
   const clipCache = new Map();
   const variantsOut = {};
+  const formats = new Set();
   let synthCount = 0;
 
   for (const [variantName, steps] of Object.entries(variantSteps)) {
@@ -331,15 +487,23 @@ async function main() {
       if (clipCache.has(key)) {
         clip = clipCache.get(key);
       } else {
-        clip = await synthesizeClip(tts, raw, {
+        const made = await synthesizeClip(tts, raw, {
           voice: opts.voice,
           speed: opts.speed,
           tag: `${variantName}-${k}`,
+          label: `${variantName} step ${k}`,
+          maxTokens,
+          allowWav: opts.allowWav,
+          TextSplitterStream,
         });
+        clip = made ? made.clip : null;
         clipCache.set(key, clip);
-        if (clip) {
+        if (made) {
           synthCount += 1;
-          process.stdout.write(`studio-voice: ${variantName} step ${k} -> ${clip.duration.toFixed(1)}s (${clip.type})\n`);
+          formats.add(made.format);
+          process.stdout.write(
+            `studio-voice: ${variantName} step ${k} -> ${clip.duration.toFixed(1)}s (${clip.type}, ${made.pieces} piece${made.pieces === 1 ? "" : "s"})\n`,
+          );
         }
       }
       tracks.push(clip);
@@ -355,7 +519,7 @@ async function main() {
   };
   writeFileSync(absOut, JSON.stringify(payload));
   console.log(
-    `studio-voice: wrote ${absOut} (${synthCount} unique clip${synthCount === 1 ? "" : "s"}, ${Object.keys(variantsOut).length} variant${Object.keys(variantsOut).length === 1 ? "" : "s"})`,
+    `studio-voice: wrote ${[...formats].join("+") || "no audio"} ${absOut} (${synthCount} unique clip${synthCount === 1 ? "" : "s"}, ${Object.keys(variantsOut).length} variant${Object.keys(variantsOut).length === 1 ? "" : "s"})`,
   );
 }
 
