@@ -648,13 +648,25 @@ function installPageProbes() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
   };
-  // The box of an element's rendered text (it can overflow the element's own box).
+  // The box of an element's visible text: text can overflow the element's own box, unless the
+  // element clips its overflow (an ellipsis), in which case only the part inside the box shows.
   window.__studioQaTextBox = (el) => {
-    if (!window.__studioQaBox(el)) return null;
+    const own = window.__studioQaBox(el);
+    if (!own) return null;
     const range = document.createRange();
     range.selectNodeContents(el);
     const r = range.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+    if (!(r.width > 0 && r.height > 0)) return null;
+    let box = { x: r.left, y: r.top, w: r.width, h: r.height };
+    const cs = window.getComputedStyle(el);
+    if (cs.overflowX !== "visible" || cs.overflowY !== "visible") {
+      const x = Math.max(box.x, own.x);
+      const y = Math.max(box.y, own.y);
+      const w = Math.min(box.x + box.w, own.x + own.w) - x;
+      const h = Math.min(box.y + box.h, own.y + own.h) - y;
+      box = w > 0 && h > 0 ? { x, y, w, h } : null;
+    }
+    return box;
   };
 }
 
