@@ -366,14 +366,17 @@ function runRuntime(spec, opts = {}) {
     querySelectorAll: () => [],
   };
 
+  const windowListeners = {};
   const windowMock = {
     innerWidth: 1280,
     innerHeight: 720,
     devicePixelRatio: 2,
     location: { hash: opts.hash ?? "" },
-    addEventListener() {},
+    addEventListener(type, fn) { (windowListeners[type] ||= []).push(fn); },
     document: documentMock,
   };
+  if (opts.matchMedia) windowMock.matchMedia = opts.matchMedia;
+  opts.beforeRun?.((id) => ids.get(id));
 
   let nowMs = opts.initialNow ?? 1000;
   let rafCallback = null;
@@ -401,6 +404,7 @@ function runRuntime(spec, opts = {}) {
     errors,
     el: (id) => ids.get(id),
     click: (id) => ids.get(id).fire("click", {}),
+    fireWindow: (type, ev = {}) => { for (const fn of windowListeners[type] || []) fn(ev); },
     stepFrame(deltaMs) {
       nowMs += deltaMs;
       const cb = rafCallback;
@@ -877,4 +881,49 @@ test("a swipe on the narration card changes the step and does not swallow the ne
   card.fire("pointerdown", { pointerId: 3, clientX: 90, clientY: 10 });
   card.fire("pointerup", { pointerId: 3, clientX: 220, clientY: 12 });
   assert.equal(rt.api.currentStep, 0, "a swipe right moves back");
+});
+
+test("turning the phone with Tune open re-lays the scene; opening Tune alone keeps the scene's layout", () => {
+  const spec = sampleSpec();
+  spec.phoneView = true;
+  spec.engineBundle = `
+    globalThis.__sceneLayouts = [];
+    globalThis.STUDIO_SCENE = {
+      mount(canvas, ctx) {
+        globalThis.__sceneLayouts.push(["mount", ctx.layout]);
+        return {
+          update() {}, setCamera() {}, setFocus() {}, setReveal() {}, getCalloutPos() { return null; },
+          setTheme() {}, resetCamera() {},
+          setLayout(layout) { globalThis.__sceneLayouts.push(["setLayout", layout]); },
+        };
+      },
+    };
+  `;
+  let upright = true;
+  const rt = runRuntime(spec, {
+    matchMedia: (query) => ({ matches: query.includes("orientation: portrait") ? upright : !upright }),
+    beforeRun: (el) => {
+      el("studio-canvas").clientWidth = 393;
+      el("studio-canvas").clientHeight = 500;
+    },
+  });
+  const calls = () => JSON.parse(JSON.stringify(rt.sandbox.__sceneLayouts));
+  const canvas = rt.el("studio-canvas");
+  assert.equal(rt.api.state().layout, "portrait-phone");
+  assert.deepEqual(calls(), [["mount", "portrait"]]);
+
+  // Tune shrinks the band to a wide shape, but the scene keeps its layout while the panel is open.
+  rt.api.toggleControls(true);
+  canvas.clientHeight = 300;
+  rt.stepFrame(16);
+  assert.deepEqual(calls(), [["mount", "portrait"]]);
+
+  // The phone turns with Tune still open: the layout itself changed, so the scene follows it.
+  upright = false;
+  canvas.clientWidth = 852;
+  canvas.clientHeight = 393;
+  rt.fireWindow("resize");
+  assert.equal(rt.api.state().layout, "landscape-phone");
+  assert.deepEqual(calls(), [["mount", "portrait"], ["setLayout", "landscape"]]);
+  assert.equal(rt.api.state().sceneLayout, "landscape");
 });

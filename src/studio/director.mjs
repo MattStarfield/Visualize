@@ -602,8 +602,9 @@ function directorRuntime(CONFIG, externalSimModel) {
       recordIssue("runtime", "resize", err);
     }
     // Tune and an expanded challenge shrink the band only while open; keep the scene's layout (and the
-    // learner's pinch and pan) until they close.
-    const transientPanel = state.controlsOpen || state.challengeExpanded;
+    // learner's pinch and pan) until they close. A turn of the phone changes the layout itself, so the
+    // scene follows it even with a panel open.
+    const transientPanel = (state.controlsOpen || state.challengeExpanded) && state.layout === previous;
     const hint = transientPanel && sceneLayout !== null ? sceneLayout : sceneLayoutHint();
     if (hint !== sceneLayout) {
       const mounted = sceneLayout !== null;
