@@ -13,6 +13,7 @@ Lessons were desktop-first: at 393 × 852 four dock controls sat off-screen, the
 - **Playback (`director.mjs`):** each distinct clip stored once; one reused audio element; a failed start is shown and pauses; Play on the last step plays it.
 - **Variant clicks (`director.mjs`):** a click keeps the step's own inputs.
 - **Gate (`scripts/check-studio.mjs`):** phone viewports, Play on every step with real clicks, payload decode, variant-click equality, an 8 MiB page cap; `STUDIO_CONFIG` read through `scripts/lib/studio-config.mjs`; fixtures in `test/fixtures/`.
+- **Page-load limit (`scripts/check-studio.mjs`):** `--nav-timeout <ms>` (or `--nav-timeout=<ms>`) sets how long each page load may take, default 20000 ms. A software renderer loading a heavy 3D page can take longer than the fixed 20 s (17–18 s for `turbofan-studio` under SwiftShader on a Raspberry Pi 5), so the gate failed with a navigation timeout before it checked anything. A value that is not a whole number from 1 to 2147483647 stops the gate.
 
 ## [3.2.0] (2026-12-02) — Real-World Reference Grounding & Adversarial Fresh-Context Verifiers
 

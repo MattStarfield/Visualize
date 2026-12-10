@@ -5,8 +5,10 @@ import {
   checkCalloutChromeOverlap,
   checkVariantOverrideConflict,
   computeVariantKeys,
+  DEFAULT_NAV_TIMEOUT_MS,
   isBadTelemetryValue,
   parseArgs,
+  parseNavTimeout,
   parseStudioConfigFromHtml,
   PAGE_SIZE_LIMIT,
   checkChromeOverlap,
@@ -273,8 +275,46 @@ const STUDIO_CONFIG = {"title":"Demo; Test","steps":[{"step":0,"narration":"A; B
       shotsDir: "/tmp/shots",
       fast: true,
       allSteps: true,
+      navTimeoutMs: 20000,
     });
   });
+});
+
+describe("check-studio — --nav-timeout", () => {
+  it("defaults to 20000 ms", () => {
+    assert.equal(DEFAULT_NAV_TIMEOUT_MS, 20000);
+    assert.equal(parseArgs(["dist/demo.html"]).navTimeoutMs, 20000);
+  });
+
+  it("reads the value before or after the page, and in the --flag=value form", () => {
+    assert.equal(parseArgs(["--nav-timeout", "45000", "dist/demo.html"]).navTimeoutMs, 45000);
+    assert.equal(parseArgs(["dist/demo.html", "--nav-timeout", "45000"]).navTimeoutMs, 45000);
+    assert.equal(parseArgs(["dist/demo.html", "--nav-timeout=45000"]).navTimeoutMs, 45000);
+    assert.equal(parseArgs(["--nav-timeout", "45000", "dist/demo.html"]).file, "dist/demo.html");
+  });
+
+  it("keeps the last value when the flag is repeated", () => {
+    assert.equal(parseArgs(["dist/demo.html", "--nav-timeout", "1000", "--nav-timeout=2000"]).navTimeoutMs, 2000);
+    assert.equal(parseArgs(["dist/demo.html", "--nav-timeout=2000", "--nav-timeout", "3000"]).navTimeoutMs, 3000);
+  });
+
+  it("accepts the largest value a Node timer can hold", () => {
+    assert.equal(parseNavTimeout("2147483647"), 2147483647);
+    assert.equal(parseNavTimeout("1"), 1);
+  });
+
+  it("refuses a missing value or another flag in its place", () => {
+    assert.throws(() => parseArgs(["dist/demo.html", "--nav-timeout"]), /--nav-timeout needs a value/);
+    assert.throws(() => parseArgs(["dist/demo.html", "--nav-timeout", "--fast"]), /--nav-timeout needs a value/);
+  });
+
+  for (const bad of ["", "abc", "0", "-5", "1.5", "1e3", "0x10", "45.0", " 45", "2147483648"]) {
+    it(`refuses ${JSON.stringify(bad)}, naming the flag`, () => {
+      assert.throws(() => parseNavTimeout(bad), /--nav-timeout needs a whole number of milliseconds/);
+      assert.throws(() => parseArgs(["dist/demo.html", "--nav-timeout", bad]), /--nav-timeout/);
+      assert.throws(() => parseArgs(["dist/demo.html", `--nav-timeout=${bad}`]), /--nav-timeout/);
+    });
+  }
 });
 
 describe("phone, narration and variant-click checks", () => {
