@@ -8,8 +8,11 @@ import {
   buildRoundedOrthogonalPath,
   computeFlowPipeGeometry,
   computeLiftArcOffset,
+  fitScale,
   formatFlowPipeLabel,
   logicalToViewport,
+  MIN_LABEL_FONT_PX,
+  pinchCamera,
   routeOrthogonal,
   sampleCubicBezier,
   samplePolyline,
@@ -17,6 +20,8 @@ import {
   snapToGrid,
   stepSpring,
   viewportToLogical,
+  zoomCameraAbout,
+  zoomCeiling,
   type Point2D,
   type Rect2D,
   type SpringState,
@@ -442,5 +447,55 @@ describe("Engine C — FlowPipe Label Casing, Bidirectional laneOffset & Arrowhe
     const dy = b.y - a.y;
     const dot = (gPos.start.x - a.x) * dx + (gPos.start.y - a.y) * dy;
     assert.ok(Math.abs(dot) < 1e-6, `Expected perpendicular offset, dot=${dot}`);
+  });
+});
+
+describe("pinch and wheel zoom maths", () => {
+  const viewport = { width: 393, height: 583 };
+  const logical = { width: 1120, height: 640 };
+  const close = (a: number, b: number, eps = 1e-6) => Math.abs(a - b) < eps;
+
+  it("raises the zoom ceiling on a narrow screen so the smallest label can reach 11 px", () => {
+    const base = fitScale(viewport, logical);
+    const ceiling = zoomCeiling(base);
+    assert.ok(close(MIN_LABEL_FONT_PX * base * ceiling, 11), `9 px label at the ceiling = ${MIN_LABEL_FONT_PX * base * ceiling}`);
+    // On a desktop screen the fitted frame is large, so the ceiling stays at the old 2.4.
+    assert.equal(zoomCeiling(fitScale({ width: 1280, height: 800 }, logical)), 2.4);
+    assert.equal(zoomCeiling(Number.NaN), 2.4);
+  });
+
+  it("zooms by the ratio of the fingers' distance and clamps to the range", () => {
+    const start = { camera: { x: 560, y: 320, zoom: 1 }, distance: 100, midpoint: { x: 196, y: 290 } };
+    const twice = pinchCamera(start, { distance: 200, midpoint: start.midpoint }, viewport, logical, 0.55, 6);
+    assert.ok(close(twice.zoom, 2));
+    const huge = pinchCamera(start, { distance: 5000, midpoint: start.midpoint }, viewport, logical, 0.55, 6);
+    assert.equal(huge.zoom, 6);
+    const tiny = pinchCamera(start, { distance: 1, midpoint: start.midpoint }, viewport, logical, 0.55, 6);
+    assert.equal(tiny.zoom, 0.55);
+  });
+
+  it("keeps the point under the fingers' midpoint fixed while zooming, and pans with the fingers", () => {
+    const start = { camera: { x: 500, y: 300, zoom: 1.2 }, distance: 120, midpoint: { x: 120, y: 400 } };
+    const anchor = viewportToLogical(start.midpoint, start.camera, viewport, logical);
+    const moved = { x: 150, y: 380 };
+    const cam = pinchCamera(start, { distance: 180, midpoint: moved }, viewport, logical, 0.55, 6);
+    const screen = logicalToViewport(anchor, cam, viewport, logical);
+    assert.ok(close(screen.x, moved.x, 1e-6) && close(screen.y, moved.y, 1e-6), JSON.stringify(screen));
+  });
+
+  it("does not move the camera when a second finger lands without moving (no jump)", () => {
+    const start = { camera: { x: 431.5, y: 288.25, zoom: 1.7 }, distance: 140, midpoint: { x: 180, y: 260 } };
+    const cam = pinchCamera(start, { distance: start.distance, midpoint: start.midpoint }, viewport, logical, 0.55, 6);
+    assert.ok(close(cam.x, start.camera.x) && close(cam.y, start.camera.y) && close(cam.zoom, start.camera.zoom));
+  });
+
+  it("wheel zoom keeps the point under the cursor fixed", () => {
+    const cam = { x: 600, y: 330, zoom: 1 };
+    const cursor = { x: 300, y: 120 };
+    const anchor = viewportToLogical(cursor, cam, viewport, logical);
+    const next = zoomCameraAbout(cam, 1.8, cursor, viewport, logical);
+    const screen = logicalToViewport(anchor, next, viewport, logical);
+    assert.ok(close(screen.x, cursor.x) && close(screen.y, cursor.y));
+    assert.equal(next.zoom, 1.8);
   });
 });

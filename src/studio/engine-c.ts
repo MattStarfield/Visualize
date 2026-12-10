@@ -389,6 +389,72 @@ export function viewportToLogical(
   };
 }
 
+/** The smallest literal label font size Engine C draws (badges), in logical px. */
+export const MIN_LABEL_FONT_PX = 9;
+
+/** The scale that fits the logical frame into the viewport, before the camera's zoom. */
+export function fitScale(viewport: Size2D, logicalSize: Size2D): number {
+  return Math.min(
+    Math.max(1, viewport.width) / Math.max(1, logicalSize.width),
+    Math.max(1, viewport.height) / Math.max(1, logicalSize.height),
+  );
+}
+
+/**
+ * The highest camera zoom: enough for the smallest label to reach `targetPx` on screen, and never
+ * below `minCeiling` (the desktop limit). On a narrow screen the fitted frame is small, so the
+ * ceiling rises with it.
+ */
+export function zoomCeiling(
+  baseScale: number,
+  smallestFontPx = MIN_LABEL_FONT_PX,
+  targetPx = 11,
+  minCeiling = 2.4,
+): number {
+  const s = Number.isFinite(baseScale) && baseScale > 0 ? baseScale : 1;
+  const f = Number.isFinite(smallestFontPx) && smallestFontPx > 0 ? smallestFontPx : MIN_LABEL_FONT_PX;
+  return Math.max(minCeiling, targetPx / (f * s));
+}
+
+/** Zooms the camera to `zoom` while keeping the logical point under `pointPx` fixed on screen. */
+export function zoomCameraAbout(
+  camera: CameraState,
+  zoom: number,
+  pointPx: Point2D,
+  viewport: Size2D,
+  logicalSize: Size2D,
+): CameraState {
+  const before = viewportToLogical(pointPx, camera, viewport, logicalSize);
+  const after = viewportToLogical(pointPx, { x: camera.x, y: camera.y, zoom }, viewport, logicalSize);
+  return { x: camera.x + before.x - after.x, y: camera.y + before.y - after.y, zoom };
+}
+
+/**
+ * The camera for a two-finger pinch: zoom scales by the ratio of the fingers' distance to their
+ * distance when the pinch began, clamped to [minZoom, maxZoom], and the logical point that was under
+ * the starting midpoint stays under the current midpoint (so a pinch also pans with the fingers).
+ */
+export function pinchCamera(
+  start: { camera: CameraState; distance: number; midpoint: Point2D },
+  current: { distance: number; midpoint: Point2D },
+  viewport: Size2D,
+  logicalSize: Size2D,
+  minZoom: number,
+  maxZoom: number,
+): CameraState {
+  const ratio = current.distance / Math.max(1, start.distance);
+  const zoom = Math.max(minZoom, Math.min(maxZoom, start.camera.zoom * (Number.isFinite(ratio) ? ratio : 1)));
+  const anchor = viewportToLogical(start.midpoint, start.camera, viewport, logicalSize);
+  const scale = Math.max(1e-6, fitScale(viewport, logicalSize) * zoom);
+  const vw = Math.max(1, viewport.width);
+  const vh = Math.max(1, viewport.height);
+  return {
+    x: anchor.x - (current.midpoint.x - vw * 0.5) / scale,
+    y: anchor.y - (current.midpoint.y - vh * 0.5) / scale,
+    zoom,
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Zero-Overlap Orthogonal Router & Polyline Sampling                        */
 /* -------------------------------------------------------------------------- */
@@ -1963,85 +2029,125 @@ export function createEditorialStage(
   syncThemeDefs();
 
   // ---- Interactive Camera Pan & Zoom on Canvas ----
+  // Pointers are tracked by id: one pointer pans, two pinch-zoom about their midpoint. Adding or
+  // lifting a finger re-bases the gesture on the camera as it is, so the view never jumps.
+  const MIN_ZOOM = 0.55;
   let isDragging = false;
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let dragCamStartX = 0;
-  let dragCamStartY = 0;
+  const activePointers = new Map<number, Point2D>();
+  type PanGesture = { kind: "pan"; startX: number; startY: number; camX: number; camY: number };
+  type PinchGesture = {
+    kind: "pinch";
+    ids: [number, number];
+    left: number;
+    top: number;
+    start: { camera: CameraState; distance: number; midpoint: Point2D };
+  };
+  let gesture: PanGesture | PinchGesture | null = null;
 
-  const onPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    isDragging = true;
-    dragStartX = e.clientX;
-    dragStartY = e.clientY;
-    dragCamStartX = camX.value;
-    dragCamStartY = camY.value;
-    // Yield Director camera transition immediately on user drag
+  const maxZoom = (): number => zoomCeiling(fitScale(viewport, logicalSize));
+
+  function beginGesture(): void {
+    // Yield any Director camera transition to the user's hand immediately.
     camTarget = { x: camX.value, y: camY.value, zoom: camZoom.value };
     camX.velocity = 0;
     camY.velocity = 0;
+    camZoom.velocity = 0;
+    const [idA, idB] = [...activePointers.keys()];
+    const a = idA === undefined ? undefined : activePointers.get(idA);
+    const b = idB === undefined ? undefined : activePointers.get(idB);
+    if (idA !== undefined && idB !== undefined && a && b) {
+      const rect = canvas.getBoundingClientRect();
+      gesture = {
+        kind: "pinch",
+        ids: [idA, idB],
+        left: rect.left,
+        top: rect.top,
+        start: {
+          camera: { ...camTarget },
+          distance: Math.hypot(b.x - a.x, b.y - a.y),
+          midpoint: { x: (a.x + b.x) / 2 - rect.left, y: (a.y + b.y) / 2 - rect.top },
+        },
+      };
+    } else if (a) {
+      gesture = { kind: "pan", startX: a.x, startY: a.y, camX: camTarget.x, camY: camTarget.y };
+    } else {
+      gesture = null;
+    }
+    isDragging = gesture !== null;
+  }
+
+  // The camera follows the fingers directly (spring values set, not only targets), so it never lags.
+  function setCameraNow(cam: CameraState): void {
+    camTarget = { ...cam };
+    camX = { value: cam.x, velocity: 0 };
+    camY = { value: cam.y, velocity: 0 };
+    camZoom = { value: cam.zoom, velocity: 0 };
+  }
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // Ignore synthetic events without active pointer capture
     }
+    beginGesture();
   };
 
   const onPointerMove = (e: PointerEvent) => {
-    if (!isDragging) return;
-    const baseScale = Math.min(
-      Math.max(1, viewport.width) / logicalSize.width,
-      Math.max(1, viewport.height) / logicalSize.height,
+    if (!activePointers.has(e.pointerId) || !gesture) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (gesture.kind === "pan") {
+      const scale = Math.max(1e-4, fitScale(viewport, logicalSize) * camZoom.value);
+      const dx = (e.clientX - gesture.startX) / scale;
+      const dy = (e.clientY - gesture.startY) / scale;
+      setCameraNow({ x: gesture.camX - dx, y: gesture.camY - dy, zoom: camZoom.value });
+      return;
+    }
+    const a = activePointers.get(gesture.ids[0]);
+    const b = activePointers.get(gesture.ids[1]);
+    if (!a || !b) return;
+    const cam = pinchCamera(
+      gesture.start,
+      {
+        distance: Math.hypot(b.x - a.x, b.y - a.y),
+        midpoint: { x: (a.x + b.x) / 2 - gesture.left, y: (a.y + b.y) / 2 - gesture.top },
+      },
+      viewport,
+      logicalSize,
+      MIN_ZOOM,
+      maxZoom(),
     );
-    const scale = Math.max(1e-4, baseScale * camZoom.value);
-    const dx = (e.clientX - dragStartX) / scale;
-    const dy = (e.clientY - dragStartY) / scale;
-    camTarget.x = dragCamStartX - dx;
-    camTarget.y = dragCamStartY - dy;
-    camX.value = camTarget.x;
-    camY.value = camTarget.y;
-    camX.velocity = 0;
-    camY.velocity = 0;
+    setCameraNow(cam);
   };
 
-  const onPointerUp = (e: PointerEvent) => {
-    if (!isDragging) return;
-    isDragging = false;
+  const onPointerEnd = (e: PointerEvent) => {
+    if (!activePointers.delete(e.pointerId)) return;
     try {
       canvas.releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
     }
+    beginGesture();
   };
 
   const onWheel = (e: WheelEvent) => {
     e.preventDefault();
     const factor = Math.exp(-e.deltaY * 0.0014);
-    const nextZoom = Math.max(0.55, Math.min(2.4, camTarget.zoom * factor));
+    const nextZoom = Math.max(MIN_ZOOM, Math.min(maxZoom(), camTarget.zoom * factor));
 
-    // Zoom smoothly toward cursor point
+    // Zoom toward the cursor. Both focal points come from the target camera, so a wheel turn during
+    // a camera transition does not drift.
     const rect = canvas.getBoundingClientRect();
     const pointerPx = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-    const before = viewportToLogical(
-      pointerPx,
-      { x: camX.value, y: camY.value, zoom: camZoom.value },
-      viewport,
-      logicalSize,
-    );
-    camTarget.zoom = nextZoom;
-    const after = viewportToLogical(
-      pointerPx,
-      { x: camTarget.x, y: camTarget.y, zoom: nextZoom },
-      viewport,
-      logicalSize,
-    );
-    camTarget.x += before.x - after.x;
-    camTarget.y += before.y - after.y;
+    camTarget = zoomCameraAbout(camTarget, nextZoom, pointerPx, viewport, logicalSize);
   };
 
   canvas.addEventListener("pointerdown", onPointerDown);
   window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointerup", onPointerEnd);
+  window.addEventListener("pointercancel", onPointerEnd);
   canvas.addEventListener("wheel", onWheel, { passive: false });
 
   // ---- Helper Predicates for Reveal / Focus / Accent ----
@@ -4673,8 +4779,10 @@ export function createEditorialStage(
   function destroy(): void {
     canvas.removeEventListener("pointerdown", onPointerDown);
     window.removeEventListener("pointermove", onPointerMove);
-    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointerup", onPointerEnd);
+    window.removeEventListener("pointercancel", onPointerEnd);
     canvas.removeEventListener("wheel", onWheel);
+    activePointers.clear();
     svg.remove();
   }
 
