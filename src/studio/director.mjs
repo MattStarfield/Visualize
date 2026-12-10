@@ -234,6 +234,7 @@ function directorRuntime(CONFIG, externalSimModel) {
   const bottomEl = $("sd-bottom");
   const query = (sel) => (typeof document.querySelector === "function" ? document.querySelector(sel) : null);
   const stageEl = query(".sd-stage");
+  const topEl = query(".sd-top");
   const variantsEl = query(".sd-variants");
   const topChromeEls = [query(".sd-brand"), $("sd-steps"), $("sd-telemetry"), query(".sd-utils")];
   const homeOf = (el) => (el && el.parentNode ? { parent: el.parentNode, next: el.nextSibling } : null);
@@ -555,15 +556,25 @@ function directorRuntime(CONFIG, externalSimModel) {
 
     const H = window.innerHeight || 720;
     const style = document.body?.style;
-    if (state.layout === "portrait-phone") {
-      let topEdge = 0;
-      for (const el of topChromeEls) {
-        const r = rectOf(el);
-        if (r) topEdge = Math.max(topEdge, r.bottom);
+    // The bottom edge of the top chrome and the top edge of the bottom stack. In portrait both are
+    // opaque panels and the band runs from one to the other, so no backdrop seam shows.
+    let chromeTop = 0;
+    let stackTop = H;
+    if (phone) {
+      const topPanel = state.layout === "portrait-phone" ? rectOf(topEl) : null;
+      if (topPanel) chromeTop = topPanel.bottom;
+      else {
+        for (const el of topChromeEls) {
+          const r = rectOf(el);
+          if (r) chromeTop = Math.max(chromeTop, r.bottom);
+        }
       }
       const stack = rectOf(bottomEl);
-      band.top = Math.round(topEdge + 2);
-      band.bottom = Math.round(stack ? stack.top - 2 : H);
+      if (stack) stackTop = stack.top;
+    }
+    if (state.layout === "portrait-phone") {
+      band.top = Math.round(chromeTop);
+      band.bottom = Math.round(stackTop);
     } else {
       band.top = 0;
       band.bottom = H;
@@ -571,8 +582,8 @@ function directorRuntime(CONFIG, externalSimModel) {
     if (style && typeof style.setProperty === "function") {
       style.setProperty("--sd-band-top", `${band.top}px`);
       style.setProperty("--sd-band-bottom", `${Math.max(0, H - band.bottom)}px`);
-      const stack = phone ? rectOf(bottomEl) : null;
-      style.setProperty("--sd-stack-top", `${Math.round(stack ? H - stack.top : 0)}px`);
+      style.setProperty("--sd-chrome-top", `${Math.round(chromeTop)}px`);
+      style.setProperty("--sd-stack-top", `${Math.round(Math.max(0, H - stackTop))}px`);
     }
     const stageRect = rectOf(stageEl);
     band.offsetX = stageRect ? stageRect.left : 0;
@@ -654,8 +665,13 @@ function directorRuntime(CONFIG, externalSimModel) {
     if (!stepsNav) return;
     for (const btn of stepsNav.querySelectorAll(".sd-step")) {
       const idx = Number(btn.dataset.step);
-      if (idx === state.step) btn.setAttribute("aria-current", "step");
-      else btn.removeAttribute("aria-current");
+      if (idx === state.step) {
+        btn.setAttribute("aria-current", "step");
+        // On a phone the strip scrolls sideways; keep the current step in view.
+        if (state.layout !== "desktop" && typeof btn.scrollIntoView === "function") {
+          btn.scrollIntoView({ block: "nearest", inline: "center" });
+        }
+      } else btn.removeAttribute("aria-current");
     }
   }
 
@@ -1376,10 +1392,9 @@ function directorRuntime(CONFIG, externalSimModel) {
   }
 
   if (challengeEl) {
-    // On a phone the card is one row; tapping its head expands it in place.
-    const head = typeof challengeEl.querySelector === "function" ? challengeEl.querySelector(".sd-challenge-head") : null;
-    head?.addEventListener?.("click", () => {
-      if (state.layout === "desktop") return;
+    // On a phone the card is one row; a tap on it (not on Continue) expands it in place.
+    challengeEl.addEventListener("click", (e) => {
+      if (state.layout === "desktop" || e?.target?.closest?.(".sd-continue-btn")) return;
       state.challengeExpanded = !state.challengeExpanded;
       challengeEl.dataset.expanded = String(state.challengeExpanded);
       scheduleLayout();
@@ -1503,7 +1518,7 @@ function directorRuntime(CONFIG, externalSimModel) {
   });
   if (typeof ResizeObserver === "function") {
     const observer = new ResizeObserver(() => scheduleLayout());
-    for (const el of [query(".sd-top"), bottomEl]) if (el) observer.observe(el);
+    for (const el of [topEl, bottomEl]) if (el) observer.observe(el);
   }
 
   window.addEventListener("hashchange", applyHash);
