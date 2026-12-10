@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
+import { readStudioConfig } from "./lib/studio-config.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
@@ -290,48 +291,137 @@ export function auditStepMeta(stepMeta, context = {}) {
 }
 
 /**
- * Extracts and parses the embedded `STUDIO_CONFIG` JSON object from a standalone Studio HTML page.
- * Returns null if not found or invalid JSON.
+ * The largest page an embedding host should be asked to accept: 8 MiB (the embed cap of the hosts
+ * that frame these pages). Narration is most of a page's size, so a page past it usually repeats
+ * clips or carries uncompressed audio.
  */
-export function parseStudioConfigFromHtml(html) {
-  if (typeof html !== "string") return null;
-  const marker = "const STUDIO_CONFIG = ";
-  const startIdx = html.indexOf(marker);
-  if (startIdx < 0) return null;
-  const jsonStart = html.indexOf("{", startIdx + marker.length);
-  if (jsonStart < 0) return null;
+export const PAGE_SIZE_LIMIT = 8 * 1024 * 1024;
 
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = jsonStart; i < html.length; i++) {
-    const ch = html[i];
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-    } else {
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{") {
-        depth += 1;
-      } else if (ch === "}") {
-        depth -= 1;
-        if (depth === 0) {
-          try {
-            return JSON.parse(html.slice(jsonStart, i + 1));
-          } catch {
-            return null;
-          }
-        }
+/** Fails a built page over `max` bytes, naming both numbers. */
+export function checkPageSize(bytes, max = PAGE_SIZE_LIMIT) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= max) return [];
+  return [`page is ${n} bytes, over the ${max}-byte limit (8 MiB); store each narration clip once and encode it as MP3`];
+}
+
+/**
+ * Play on every step: `results` holds { step, hasClip, started, status, error } per step, from a
+ * real click on the step's button and a real click on Play. A step with a clip must start it.
+ */
+export function checkNarrationStart(results, ua = "this browser") {
+  const failures = [];
+  for (const r of Array.isArray(results) ? results : []) {
+    if (!r || !r.hasClip || r.started) continue;
+    const why = [r.status ?? "no status", r.error].filter(Boolean).join(" ");
+    failures.push(`narration step ${r.step}: clip did not start (${why}) in ${ua}`);
+  }
+  return failures;
+}
+
+/** Narration payloads no step reaches by default must still load: { variant, step, type, ok, code }. */
+export function checkNarrationDecode(results, ua = "this browser") {
+  const failures = [];
+  for (const r of Array.isArray(results) ? results : []) {
+    if (!r || r.ok) continue;
+    failures.push(`narration ${r.variant} step ${r.step}: corrupt ${r.type || "audio"} (error ${r.code ?? "?"}) in ${ua}`);
+  }
+  return failures;
+}
+
+/**
+ * Phone layouts: every control box { name, x, y, w, h } lies inside the viewport and is at least
+ * `minSize` px in both directions (a finger needs that much).
+ */
+export function checkControlsInViewport(controls, viewport, minSize = 32) {
+  const failures = [];
+  const vw = Number(viewport?.width);
+  const vh = Number(viewport?.height);
+  for (const c of Array.isArray(controls) ? controls : []) {
+    if (!c) continue;
+    const box = `${Math.round(c.x)},${Math.round(c.y)} ${Math.round(c.w)}x${Math.round(c.h)}`;
+    if (c.x < -1 || c.y < -1 || c.x + c.w > vw + 1 || c.y + c.h > vh + 1) {
+      failures.push(`${c.name} is outside the viewport (${box} in ${vw}x${vh})`);
+    } else if (c.w < minSize - 0.5 || c.h < minSize - 0.5) {
+      failures.push(`${c.name} is ${Math.round(c.w)}x${Math.round(c.h)}, under ${minSize}x${minSize}`);
+    }
+  }
+  return failures;
+}
+
+/** Phone layouts: no two named parts of the player overlap (by more than `tolerance` px). */
+export function checkChromeOverlap(boxes, tolerance = 1) {
+  const failures = [];
+  const list = (Array.isArray(boxes) ? boxes : []).filter((b) => b && b.w > 0 && b.h > 0);
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      const a = list[i];
+      const b = list[j];
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (ox > tolerance && oy > tolerance) {
+        failures.push(`${a.name} overlaps ${b.name} by ${Math.round(ox)}x${Math.round(oy)}px`);
       }
     }
   }
-  return null;
+  return failures;
+}
+
+/**
+ * A lesson made with a phone view: every rendered diagram label { text, px } is at least `min` px
+ * on screen, and the step shows at least one label (an empty stage would pass "non-blank").
+ */
+export function checkTextFloor(labels, min = 8) {
+  const list = Array.isArray(labels) ? labels : [];
+  if (list.length === 0) return ["no diagram label is rendered"];
+  const failures = [];
+  for (const l of list) {
+    if (!(l.px >= min - 0.05)) {
+      const text = String(l.text ?? "").replace(/\s+/g, " ").trim().slice(0, 40);
+      failures.push(`"${text}" at ${Number(l.px).toFixed(1)}px (min ${min})`);
+    }
+  }
+  return failures;
+}
+
+/** The one-line hint a phone shows: which way to hold the phone for the larger diagram. */
+export function expectedPhoneHint(phoneView, orientation) {
+  if (orientation === "landscape" && phoneView) return "Turn your phone upright for a larger diagram";
+  if (orientation === "portrait" && !phoneView) {
+    return "Made for a larger screen: turn your phone sideways or pinch to zoom";
+  }
+  return "Pinch to zoom, drag to move";
+}
+
+/** The keys whose values differ between two input objects. */
+export function diffParams(a, b) {
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
+  return [...keys].filter((k) => JSON.stringify(a?.[k]) !== JSON.stringify(b?.[k])).sort();
+}
+
+/**
+ * A click on a variant keeps the step's own inputs: for each { step, variant, clicked, seeked }, the
+ * inputs after seeking the step and clicking the variant equal those after seeking under it.
+ */
+export function checkClickKeepsInputs(results) {
+  const failures = [];
+  for (const r of Array.isArray(results) ? results : []) {
+    if (!r) continue;
+    if (r.unclickable) {
+      failures.push(`step ${r.step} variant ${r.variant}: the variant button is not clickable (${r.unclickable})`);
+      continue;
+    }
+    const keys = diffParams(r.clicked, r.seeked);
+    if (keys.length) failures.push(`step ${r.step} variant ${r.variant}: a click changed the step's inputs (${keys.join(", ")})`);
+  }
+  return failures;
+}
+
+/**
+ * Extracts and parses the embedded `STUDIO_CONFIG` JSON object from a standalone Studio HTML page
+ * (the last one in the page; see lib/studio-config.mjs). Returns null if not found or invalid JSON.
+ */
+export function parseStudioConfigFromHtml(html) {
+  return readStudioConfig(html);
 }
 
 export function parseArgs(argv) {
@@ -402,17 +492,24 @@ async function waitForTransition(page, ms = 360) {
   await settleFrames(page, 4);
 }
 
-async function checkCanvasNonBlank(page) {
+async function checkCanvasNonBlank(page, vp) {
   const canvasEl = await page.$("#studio-canvas");
   if (!canvasEl) {
     return { ok: false, reason: "Missing #studio-canvas element." };
   }
 
+  // The canvas must fill most of the viewport: at least 80% of its width and 40% of its height
+  // (on a phone held upright the scene draws in the band between the top and bottom chrome).
   const box = await canvasEl.boundingBox();
-  if (!box || box.width <= 400 || box.height <= 300) {
+  const minW = Math.round(vp.width * 0.8);
+  const minH = Math.round(vp.height * 0.4);
+  if (!box || box.width < minW || box.height < minH) {
     const w = box ? Math.round(box.width) : 0;
     const h = box ? Math.round(box.height) : 0;
-    return { ok: false, reason: `Canvas dimensions too small (${w}x${h}, require >400x300).` };
+    return {
+      ok: false,
+      reason: `Canvas dimensions too small (${w}x${h}, require at least ${minW}x${minH} in the ${vp.width}x${vp.height} viewport).`,
+    };
   }
 
   const b64 = await canvasEl.screenshot({ encoding: "base64" });
@@ -480,11 +577,449 @@ async function restoreInitialState(page, defaultVariant) {
   await settleFrames(page, 4);
 }
 
-async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig }) {
+// ---- Phone layouts ----
+
+const PHONE_CONTROLS = [
+  ["#sd-prev", "prev"],
+  ["#sd-play", "play"],
+  ["#sd-next", "next"],
+  ["#sd-variant-menu-btn", "variant menu button"],
+  ["#sd-tune-btn", "Tune"],
+  ["#sd-challenge-btn", "Challenge"],
+  ["#sd-reset-btn", "Reset"],
+  ["#sd-theme-btn", "theme"],
+  ["#sd-sound-btn", "sound"],
+];
+
+// The title is measured by its text, which can overflow its own box into the telemetry beside it.
+const PHONE_PARTS = [
+  [".sd-title", "title", "text"],
+  ["#sd-telemetry", "telemetry"],
+  ["#sd-steps", "step strip"],
+  ["#sd-subtitle", "narration card"],
+  ["#sd-challenge", "challenge"],
+  ["#sd-tune", "Tune"],
+  ["#sd-variant-menu", "variant menu"],
+  [".sd-dock", "dock"],
+];
+
+// Page-side helpers, installed before the page's own scripts. __studioQaPlays records every media
+// play() call and how it ended, so "did the clip start" can be read on any player version.
+function installPageProbes() {
+  window.__studioQaRejections = [];
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev?.reason;
+    window.__studioQaRejections.push(
+      reason && typeof reason === "object" && "message" in reason ? String(reason.message) : String(reason),
+    );
+  });
+  window.__studioQaPlays = [];
+  const play = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) {
+    const rec = { t: performance.now(), ok: null, error: null };
+    window.__studioQaPlays.push(rec);
+    let p;
+    try {
+      p = play.apply(this, args);
+    } catch (err) {
+      rec.ok = false;
+      rec.error = err?.name || String(err);
+      throw err;
+    }
+    if (p && typeof p.then === "function") {
+      p.then(
+        () => {
+          rec.ok = true;
+        },
+        (err) => {
+          rec.ok = false;
+          rec.error = err?.name || String(err);
+        },
+      );
+    }
+    return p;
+  };
+  window.__studioQaBox = (el) => {
+    if (!el || el.hidden) return null;
+    for (let n = el; n && n !== document.documentElement; n = n.parentElement) {
+      const cs = window.getComputedStyle(n);
+      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return null;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+  };
+  // The box of an element's rendered text (it can overflow the element's own box).
+  window.__studioQaTextBox = (el) => {
+    if (!window.__studioQaBox(el)) return null;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const r = range.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+  };
+}
+
+async function measurePhoneChrome(page) {
+  return page.evaluate(
+    ({ controls, parts }) => {
+      const box = window.__studioQaBox;
+      const out = { controls: [], parts: [] };
+      for (const [sel, name] of controls) {
+        const b = box(document.querySelector(sel));
+        if (b) out.controls.push({ name, ...b });
+      }
+      for (const el of document.querySelectorAll("#sd-steps .sd-step")) {
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const b = box(el);
+        if (b) out.controls.push({ name: `step pill ${Number(el.dataset.step) + 1}`, ...b });
+      }
+      const menu = document.getElementById("sd-variant-menu");
+      if (menu && !menu.hidden) {
+        for (const el of menu.querySelectorAll(".sd-variant-btn")) {
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          const b = box(el);
+          if (b) out.controls.push({ name: `variant "${el.dataset.variant}"`, ...b });
+        }
+      }
+      for (const [sel, name, how] of parts) {
+        const el = document.querySelector(sel);
+        const b = how === "text" ? window.__studioQaTextBox(el) : box(el);
+        if (b) out.parts.push({ name, ...b });
+      }
+      return out;
+    },
+    { controls: PHONE_CONTROLS, parts: PHONE_PARTS },
+  );
+}
+
+// Controls and overlap at a phone size, with the panels in each state a learner can put them in.
+async function auditPhoneChrome(page, vp, k) {
+  const failures = [];
+  const check = async (stateName) => {
+    await settleFrames(page, 4);
+    const m = await measurePhoneChrome(page);
+    for (const f of checkControlsInViewport(m.controls, vp)) failures.push(`[${vp.label}] step ${k} (${stateName}): ${f}`);
+    for (const f of checkChromeOverlap(m.parts)) failures.push(`[${vp.label}] step ${k} (${stateName}): ${f}`);
+  };
+  const has = (sel) => page.evaluate((s) => Boolean(window.__studioQaBox(document.querySelector(s))), sel);
+
+  await check("default");
+  const canSetCaptions = await page.evaluate(() => typeof window.__studio.setCaptions === "function");
+  if (canSetCaptions) {
+    const wasOpen = await page.evaluate(() => window.__studio.state().captionsOpen);
+    await page.evaluate((open) => window.__studio.setCaptions(open), !wasOpen);
+    await check(wasOpen ? "narration collapsed" : "narration expanded");
+    await page.evaluate((open) => window.__studio.setCaptions(open), wasOpen);
+  }
+  if (await has("#sd-tune-btn")) {
+    await page.evaluate(() => window.__studio.toggleControls(true));
+    await check("Tune open");
+    await page.evaluate(() => window.__studio.toggleControls(false));
+  }
+  if (await has("#sd-variant-menu-btn")) {
+    await page.click("#sd-variant-menu-btn");
+    await check("variant menu open");
+    if (await page.evaluate(() => !document.getElementById("sd-variant-menu")?.hidden)) {
+      await page.click("#sd-variant-menu-btn");
+    }
+  }
+  await settleFrames(page, 2);
+  return failures;
+}
+
+// A sideways swipe on the narration card changes the step (a real touch drag), and back again.
+async function auditSwipe(page, vp, stepCount) {
+  if (stepCount < 3) return [];
+  await page.evaluate(() => window.__studio.seekStep(1));
+  await settleFrames(page, 4);
+  const card = await page.evaluate(() => window.__studioQaBox(document.getElementById("sd-subtitle")));
+  if (!card) return [`[${vp.label}] swipe: the narration card is not shown`];
+  const y = card.y + card.h / 2;
+  const drag = async (fromX, toX) => {
+    await page.touchscreen.touchStart(fromX, y);
+    for (let i = 1; i <= 6; i++) await page.touchscreen.touchMove(fromX + ((toX - fromX) * i) / 6, y);
+    await page.touchscreen.touchEnd();
+    await settleFrames(page, 4);
+    return page.evaluate(() => window.__studio.state().step);
+  };
+  const cx = card.x + card.w / 2;
+  const failures = [];
+  const afterLeft = await drag(cx + 60, cx - 60);
+  if (afterLeft !== 2) failures.push(`[${vp.label}] swipe: a 120 px swipe left on the narration card left the step at ${afterLeft} (expected 2)`);
+  const afterRight = await drag(cx - 60, cx + 60);
+  if (afterRight !== afterLeft - 1) {
+    failures.push(`[${vp.label}] swipe: a 120 px swipe right on the narration card left the step at ${afterRight} (expected ${afterLeft - 1})`);
+  }
+  return failures;
+}
+
+async function auditPhoneHint(page, vp, phoneView) {
+  const orientation = vp.height >= vp.width ? "portrait" : "landscape";
+  const expected = expectedPhoneHint(phoneView, orientation);
+  const hint = await page.evaluate(() => {
+    const el = document.getElementById("sd-phone-hint");
+    return { shown: Boolean(window.__studioQaBox(el)), text: el ? el.textContent.trim() : null };
+  });
+  if (!hint.shown) return [`[${vp.label}] phone hint is not shown (expected "${expected}")`];
+  if (hint.text !== expected) return [`[${vp.label}] phone hint says "${hint.text}" (expected "${expected}")`];
+  return [];
+}
+
+// Waits until the Engine C camera has stopped moving: two successive frames give the same transform.
+async function waitCameraSettled(page, timeoutMs = 3000) {
+  await page
+    .waitForFunction(
+      () =>
+        new Promise((resolveFrame) => {
+          const read = () => document.querySelector("svg.ec-svg > g.ec-world")?.getAttribute("transform") ?? "";
+          const first = read();
+          requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame(read() === first)));
+        }),
+      { timeout: timeoutMs, polling: 50 },
+    )
+    .catch(() => {});
+}
+
+// The rendered diagram labels inside the stage, with their on-screen size (font size x screen scale).
+async function measureDiagramLabels(page) {
+  return page.evaluate(() => {
+    const stage = document.querySelector(".sd-stage")?.getBoundingClientRect();
+    const out = [];
+    for (const el of document.querySelectorAll("svg.ec-svg text")) {
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) continue;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (stage && (cx < stage.left || cx > stage.right || cy < stage.top || cy > stage.bottom)) continue;
+      const ctm = el.getScreenCTM();
+      const px = parseFloat(window.getComputedStyle(el).fontSize) * (ctm ? Math.hypot(ctm.a, ctm.b) : 1);
+      out.push({ text: el.textContent || "", px });
+    }
+    return out;
+  });
+}
+
+// ---- Narration ----
+
+// Play on every step, as a learner does it: a real click on the step's button, then on Play. A clip
+// that does not start within 4 s fails. "Started" is the player's own status where it reports one,
+// else a play() call on a media element that resolved after the click.
+/** Which steps have a narration clip under `variant`, read from the page's config (any voice shape). */
+export function clipSteps(voice, variant, stepCount) {
+  const none = Array.from({ length: stepCount }, () => false);
+  if (!voice || typeof voice !== "object") return none;
+  const pool = Array.isArray(voice.pool) ? voice.pool : null;
+  const map = voice.variants && typeof voice.variants === "object" ? voice.variants : voice;
+  const list =
+    (Array.isArray(map?.[variant]) && map[variant]) ||
+    (Array.isArray(voice) ? voice : null) ||
+    Object.values(map).find((v) => Array.isArray(v)) ||
+    null;
+  if (!list) return none;
+  return none.map((_, k) => {
+    const clip = list[k];
+    if (!clip) return false;
+    if (pool && "src" in clip) return Number.isInteger(clip.src) && Boolean(pool[clip.src]?.audio);
+    return Boolean(clip.audio);
+  });
+}
+
+async function auditNarrationStart(page, vp, stepCount, ua, hasClips) {
+  if (!hasClips.some(Boolean)) return [];
+  const results = [];
+  for (let k = 0; k < stepCount; k++) {
+    if (!hasClips[k]) continue;
+    const pill = `#sd-steps .sd-step[data-step="${k}"]`;
+    await page.evaluate((sel) => document.querySelector(sel)?.scrollIntoView({ block: "nearest", inline: "center" }), pill);
+    await page.click(pill);
+    await settleFrames(page, 3);
+    const t0 = await page.evaluate(() => performance.now());
+    await page.click("#sd-play");
+    const res = await page
+      .waitForFunction(
+        (since) => {
+          const st = window.__studio.state();
+          if (st.narration?.status === "playing") return { started: true };
+          if (st.narration?.status === "failed") return { started: false, status: "failed", error: st.narration.error };
+          if (window.__studioQaPlays.some((p) => p.t >= since && p.ok === true)) return { started: true };
+          return false;
+        },
+        { timeout: 4000, polling: 50 },
+        t0,
+      )
+      .then((h) => h.jsonValue())
+      .catch(() => null);
+    const detail = res ?? (await page.evaluate((since) => {
+      const st = window.__studio.state();
+      const plays = window.__studioQaPlays.filter((p) => p.t >= since);
+      return {
+        started: false,
+        status: st.narration?.status ?? (plays.length ? "play() did not resolve" : "no play() call"),
+        error: st.narration?.error ?? plays.at(-1)?.error ?? null,
+        currentStep: st.step,
+      };
+    }, t0));
+    results.push({ step: k, hasClip: Boolean(hasClips[k]), ...detail });
+    if (await page.evaluate(() => window.__studio.state().playing)) await page.click("#sd-play");
+  }
+  await page.evaluate(() => window.__studio.seekStep(0));
+  return checkNarrationStart(results, ua).map((f) => `[${vp.label}] ${f}`);
+}
+
+// Every distinct narration payload in the page that no step reaches under the default variant must
+// still load in this browser (a variant's own clips are played only when a learner picks it).
+function narrationPayloads(voice, defaultVariant) {
+  if (!voice || typeof voice !== "object") return [];
+  const pool = Array.isArray(voice.pool) ? voice.pool : null;
+  const lists = voice.variants && typeof voice.variants === "object" ? voice.variants : voice;
+  const items = [];
+  for (const [variant, list] of Object.entries(lists)) {
+    if (!Array.isArray(list)) continue;
+    list.forEach((clip, step) => {
+      if (!clip) return;
+      const entry = pool ? (Number.isInteger(clip.src) ? pool[clip.src] : null) : clip;
+      if (!entry?.audio) return;
+      items.push({ variant, step, type: entry.type || "audio/mpeg", audio: String(entry.audio) });
+    });
+  }
+  const reached = new Set(items.filter((i) => i.variant === defaultVariant).map((i) => `${i.type}|${i.audio}`));
+  const seen = new Set();
+  return items.filter((i) => {
+    const key = `${i.type}|${i.audio}`;
+    if (reached.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+async function auditNarrationDecode(page, vp, voice, defaultVariant, ua) {
+  const items = narrationPayloads(voice, defaultVariant);
+  if (!items.length) return [];
+  const results = await page.evaluate(async (list) => {
+    const out = [];
+    for (const it of list) {
+      const el = new Audio();
+      const src = it.audio.startsWith("data:") ? it.audio : `data:${it.type};base64,${it.audio}`;
+      const r = await new Promise((done) => {
+        const timer = setTimeout(() => done({ ok: false, code: "timeout" }), 4000);
+        el.onloadedmetadata = () => {
+          clearTimeout(timer);
+          done({ ok: true });
+        };
+        el.onerror = () => {
+          clearTimeout(timer);
+          done({ ok: false, code: el.error?.code ?? "?" });
+        };
+        el.preload = "auto";
+        el.src = src;
+        el.load();
+      });
+      out.push({ variant: it.variant, step: it.step, type: it.type, ...r });
+    }
+    return out;
+  }, items);
+  return checkNarrationDecode(results, ua).map((f) => `[${vp.label}] ${f}`);
+}
+
+// ---- Variant clicks ----
+
+// Clicks a variant the way a learner does: on a phone, through the variant menu. Returns an error
+// string when the button is not the element at its own centre (covered, or off screen).
+async function clickVariant(page, name) {
+  const viaMenu = await page.evaluate(() => Boolean(window.__studioQaBox(document.getElementById("sd-variant-menu-btn"))));
+  if (viaMenu && (await page.evaluate(() => document.getElementById("sd-variant-menu")?.hidden !== false))) {
+    await page.click("#sd-variant-menu-btn");
+    await settleFrames(page, 2);
+  }
+  const sel = `button.sd-variant-btn[data-variant="${String(name).replace(/["\\]/g, "\\$&")}"]`;
+  const hit = await page.evaluate((s) => {
+    const el = document.querySelector(s);
+    if (!el) return "missing";
+    el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const b = window.__studioQaBox(el);
+    if (!b) return "not shown";
+    const top = document.elementFromPoint(b.x + b.w / 2, b.y + b.h / 2);
+    return top && (top === el || el.contains(top)) ? null : `covered by ${top ? top.id || top.className || top.tagName : "nothing"}`;
+  }, sel);
+  if (hit) return hit;
+  await page.click(sel);
+  await settleFrames(page, 3);
+  return null;
+}
+
+// For each step and variant: the inputs after seeking the step under the default variant and then
+// clicking the variant must equal the inputs after seeking the step under that variant.
+async function auditClickKeepsInputs(page, stepCount, variantNames) {
+  const results = [];
+  if (variantNames.length < 2) return results;
+  const defaultVariant = variantNames[0];
+  for (let k = 0; k < stepCount; k++) {
+    for (const v of variantNames) {
+      await page.evaluate(({ d, k }) => {
+        window.__studio.setVariant(d);
+        window.__studio.seekStep(k);
+      }, { d: defaultVariant, k });
+      await settleFrames(page, 2);
+      const unclickable = await clickVariant(page, v);
+      if (unclickable) {
+        results.push({ step: k, variant: v, unclickable });
+        continue;
+      }
+      const clicked = await page.evaluate(() => window.__studio.state().params);
+      const seeked = await page.evaluate(({ v, k }) => {
+        window.__studio.setVariant(v);
+        window.__studio.seekStep(k);
+        return window.__studio.state().params;
+      }, { v, k });
+      results.push({ step: k, variant: v, clicked, seeked });
+    }
+  }
+  return results;
+}
+
+// The first stage of the challenge sweep in learner order: seek the challenge step under the default
+// variant, then click one variant. Prints which single clicks complete each challenge. Each probe
+// gets a fresh page, because a verified challenge stays verified.
+async function learnerOrderChallengeNotes(browser, url, vp, tryOutSteps, variantNames) {
+  const notes = [];
+  if (!tryOutSteps.length || variantNames.length < 2) return notes;
+  const defaultVariant = variantNames[0];
+  for (const k of tryOutSteps) {
+    const completes = [];
+    for (const v of variantNames) {
+      const page = await browser.newPage();
+      try {
+        await page.evaluateOnNewDocument(installPageProbes);
+        await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 1, isMobile: Boolean(vp.phone), hasTouch: Boolean(vp.phone) });
+        await page.goto(url, { waitUntil: "load", timeout: 20000 });
+        await page.waitForFunction(() => Boolean(window.__studio), { timeout: 6000 });
+        await page.evaluate(({ d, k }) => {
+          window.__studio.setVariant(d);
+          window.__studio.seekStep(k);
+        }, { d: defaultVariant, k });
+        await settleFrames(page, 3);
+        if (!(await clickVariant(page, v)) && (await page.evaluate(() => Boolean(window.__studio.state().challenge?.verified)))) {
+          completes.push(v);
+        }
+      } finally {
+        await page.close();
+      }
+    }
+    notes.push(
+      completes.length
+        ? `challenge step ${k}: a click on ${completes.map((v) => `"${v}"`).join(" or ")} completes it`
+        : `challenge step ${k}: no single variant click completes it (the learner also needs Tune)`,
+    );
+  }
+  return notes;
+}
+
+async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser" }) {
   const failures = [];
   const savedShots = [];
+  const notes = [];
   let stepCount = 0;
   let variantNames = [];
+  let phoneView = false;
 
   const page = await browser.newPage();
   const runtimeErrors = [];
@@ -498,19 +1033,16 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     }
   });
 
-  await page.evaluateOnNewDocument(() => {
-    window.__studioQaRejections = [];
-    window.addEventListener("unhandledrejection", (ev) => {
-      const reason = ev?.reason;
-      window.__studioQaRejections.push(
-        reason && typeof reason === "object" && "message" in reason
-          ? String(reason.message)
-          : String(reason),
-      );
-    });
-  });
+  await page.evaluateOnNewDocument(installPageProbes);
 
-  await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 2 });
+  // Phone viewports emulate a touch screen (isMobile, hasTouch), as a phone reports itself.
+  await page.setViewport({
+    width: vp.width,
+    height: vp.height,
+    deviceScaleFactor: 2,
+    isMobile: Boolean(vp.phone),
+    hasTouch: Boolean(vp.phone),
+  });
 
   try {
     await page.goto(url, { waitUntil: "load", timeout: 20000 });
@@ -567,7 +1099,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
 
     if (!contract.present || contract.missing.length) {
       failures.push(`[${vp.label}] Missing Studio contract: ${contract.missing.join(", ")}`);
-      return { failures, savedShots, stepCount, variantNames };
+      return { failures, savedShots, stepCount, variantNames, notes, phoneView };
     }
     if (contract.stepsLen < 2) {
       failures.push(`[${vp.label}] Expected steps.length >= 2, got ${contract.stepsLen}`);
@@ -576,6 +1108,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     variantNames = contract.variants;
     const defaultVariant = variantNames[0] ?? null;
     const engine = normalizeEngineId(contract.detectedEngine);
+    phoneView = parsedConfig?.phoneView === true;
     const diag = contract.diag || {};
     const diagStepsMeta = Array.isArray(diag.stepsMeta) ? diag.stepsMeta : [];
     const parsedSteps = Array.isArray(parsedConfig?.steps) ? parsedConfig.steps : [];
@@ -609,7 +1142,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     ).filter((c) => c && c.id && Number.isFinite(Number(c.min)) && Number.isFinite(Number(c.max)));
 
     // 2. Canvas dimensions & non-blank visual content
-    const canvasRes = await checkCanvasNonBlank(page);
+    const canvasRes = await checkCanvasNonBlank(page, vp);
     if (!canvasRes.ok) {
       failures.push(`[${vp.label}] ${canvasRes.reason}`);
     }
@@ -622,7 +1155,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       await page.evaluate((idx) => window.__studio.seekStep(idx), k);
       await settleFrames(page, 6);
 
-      const snap = await page.evaluate(() => {
+      const snap = await page.evaluate((phone) => {
         const st = window.__studio.state();
         const liveDiag =
           typeof window.__studio.diagnostics === "function" ? window.__studio.diagnostics() : null;
@@ -644,11 +1177,18 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
         };
 
         const chromeRects = [];
-        for (const [selector, name] of [
+        const chromeSelectors = [
           ["#sd-subtitle", "#sd-subtitle"],
           ["#sd-challenge", "#sd-challenge"],
           [".sd-dock", ".sd-dock"],
-        ]) {
+        ];
+        // At phone sizes the top chrome sits close over the stage, so callouts must clear it too.
+        if (phone) {
+          for (const sel of [".sd-brand", "#sd-steps", "#sd-telemetry", ".sd-utils", "#sd-tune"]) {
+            chromeSelectors.push([sel, sel]);
+          }
+        }
+        for (const [selector, name] of chromeSelectors) {
           const el = document.querySelector(selector);
           if (isVisibleEl(el)) {
             const r = el.getBoundingClientRect();
@@ -670,7 +1210,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
               ? `${chPrompt?.textContent || ""} ${chStatus?.textContent || ""}`
               : "",
         };
-      });
+      }, Boolean(vp.phone));
 
       const { state, liveDiag, vw, vh, chromeRects } = snap;
       if (state.step !== k) {
@@ -714,7 +1254,9 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
           title: sStep.title,
           rawCalloutCount,
           callouts: declaredCallouts,
-          visibleCallouts: Array.isArray(state.callouts) ? state.callouts : [],
+          // At phone sizes the rendered-callout checks run on 2D (Engine C) pages only: a 3D
+          // scene's anchors leave a portrait frame whatever the player does.
+          visibleCallouts: vp.phone && engine !== "C" ? undefined : Array.isArray(state.callouts) ? state.callouts : [],
           focus: dStep?.focus ?? sStep.focus ?? null,
           reveal: dStep?.reveal ?? sStep.reveal ?? null,
           camera: dStep?.camera ?? sStep.camera ?? null,
@@ -753,6 +1295,33 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
           `[${vp.label}] step ${k}: challenge text contains invalid token ("${snap.challengeText.trim()}")`,
         );
       }
+
+      if (vp.phone) {
+        failures.push(...(await auditPhoneChrome(page, vp, k)));
+        // A lesson made with a phone view holds its diagram labels to 8 px, measured in the band the
+        // scene really gets, once the camera has settled.
+        if (phoneView && engine === "C" && vp.height > vp.width) {
+          await waitCameraSettled(page);
+          for (const f of checkTextFloor(await measureDiagramLabels(page), 8)) {
+            failures.push(`[${vp.label}] step ${k}: ${f}`);
+          }
+        }
+      }
+    }
+
+    // Narration: once per run, with real clicks (a play() no click started is refused).
+    if (runOnce) {
+      const voice = parsedConfig?.voice ?? null;
+      const hasClips = clipSteps(voice, defaultVariant ?? Object.keys(voice?.variants ?? {})[0], stepCount);
+      failures.push(...(await auditNarrationStart(page, vp, stepCount, ua, hasClips)));
+      failures.push(...(await auditNarrationDecode(page, vp, voice, defaultVariant, ua)));
+    }
+
+    if (vp.phone) {
+      failures.push(...(await auditPhoneHint(page, vp, phoneView)));
+      failures.push(...(await auditSwipe(page, vp, stepCount)));
+      await page.evaluate(() => window.__studio.seekStep(0));
+      await settleFrames(page, 3);
     }
 
     // 4. Variant switching check
@@ -858,16 +1427,17 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       const midIdx = Math.min(stepCount - 1, Math.max(1, Math.floor(stepCount / 2)));
       const finalIdx = Math.max(0, stepCount - 1);
 
+      const prefix = vp.phone ? `phone-${vp.label}-` : "";
       const captures = [
-        { name: "step0-light.png", step: 0, theme: "light" },
-        { name: "step0-dark.png", step: 0, theme: "dark" },
-        { name: "mid-focus.png", step: midIdx, theme: "light" },
-        { name: "final-step.png", step: finalIdx, theme: "light" },
+        { name: `${prefix}step0-light.png`, step: 0, theme: "light" },
+        { name: `${prefix}step0-dark.png`, step: 0, theme: "dark" },
+        { name: `${prefix}mid-focus.png`, step: midIdx, theme: "light" },
+        { name: `${prefix}final-step.png`, step: finalIdx, theme: "light" },
       ];
 
       if (allSteps) {
         for (let k = 0; k < stepCount; k++) {
-          captures.push({ name: `step${k}-light.png`, step: k, theme: "light" });
+          captures.push({ name: `${prefix}step${k}-light.png`, step: k, theme: "light" });
         }
       }
 
@@ -885,6 +1455,14 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
         await page.screenshot({ path: shotPath });
         savedShots.push(shotPath);
       }
+    }
+
+    // 7b. A click on a variant keeps the step's own inputs (full mode).
+    if (!fast) {
+      for (const f of checkClickKeepsInputs(await auditClickKeepsInputs(page, stepCount, variantNames))) {
+        failures.push(`[${vp.label}] ${f}`);
+      }
+      await restoreInitialState(page, defaultVariant);
     }
 
     // 8. Challenge reachability sweep (variants × control extremes)
@@ -974,6 +1552,10 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       await restoreInitialState(page, defaultVariant);
     }
 
+    if (runOnce && !fast) {
+      notes.push(...(await learnerOrderChallengeNotes(browser, url, vp, tryOutStepIndices, variantNames)));
+    }
+
     // 9. Collect any unhandled promise rejections, diagnostics errors & runtime errors
     const { rejections, diagErrors } = await page.evaluate(() => ({
       rejections: window.__studioQaRejections || [],
@@ -996,7 +1578,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     await page.close();
   }
 
-  return { failures, savedShots, stepCount, variantNames };
+  return { failures, savedShots, stepCount, variantNames, notes, phoneView };
 }
 
 async function main() {
@@ -1016,32 +1598,45 @@ async function main() {
 
   const html = readFileSync(absFile, "utf8");
   const parsedConfig = parseStudioConfigFromHtml(html);
+  const allFailures = [...checkPageSize(Buffer.byteLength(html))];
 
   const url = pathToFileURL(absFile).href;
+  // Desktop sizes, a phone held upright and a phone held sideways. --fast keeps one desktop size and
+  // the upright phone.
+  const phonePortrait = { label: "393x852", width: 393, height: 852, phone: true };
+  const phoneLandscape = { label: "852x393", width: 852, height: 393, phone: true };
   const viewports = fast
-    ? [{ label: "1440x900", width: 1440, height: 900 }]
+    ? [{ label: "1440x900", width: 1440, height: 900 }, phonePortrait]
     : [
         { label: "1440x900", width: 1440, height: 900 },
         { label: "1280x800", width: 1280, height: 800 },
+        phonePortrait,
+        phoneLandscape,
       ];
 
   const browser = await launchStudioChrome();
-  const allFailures = [];
+  const ua = await browser.version().catch(() => "this browser");
   let savedShots = [];
   let stepsSummary = 0;
   let variantsSummary = 0;
+  const notes = [];
 
   try {
     for (let i = 0; i < viewports.length; i++) {
       const vp = viewports[i];
+      const shoot = shotsDir && (i === 0 || vp === phonePortrait);
       const res = await auditViewport(browser, url, vp, {
-        shotsDir: i === 0 && shotsDir ? resolve(shotsDir) : null,
+        shotsDir: shoot ? resolve(shotsDir) : null,
         allSteps: i === 0 && allSteps,
         parsedConfig,
+        fast,
+        runOnce: i === 0,
+        ua,
       });
       allFailures.push(...res.failures);
+      notes.push(...res.notes);
+      savedShots.push(...res.savedShots);
       if (i === 0) {
-        savedShots = res.savedShots;
         stepsSummary = res.stepCount;
         variantsSummary = res.variantNames.length;
       }
@@ -1049,6 +1644,8 @@ async function main() {
   } finally {
     await browser.close();
   }
+
+  for (const n of notes) console.log(`studio: ${n}`);
 
   if (savedShots.length) {
     console.log("Saved Studio QA screenshots:");
@@ -1093,7 +1690,7 @@ async function main() {
   }
 
   console.log(
-    `studio: passed (${file}, ${stepsSummary} steps, ${variantsSummary} variants, ${viewports.map((v) => v.label).join(" + ")})`,
+    `studio: passed (${file}, ${stepsSummary} steps, ${variantsSummary} variants, phone view: ${parsedConfig?.phoneView === true ? "yes" : "no"}, ${viewports.map((v) => v.label).join(" + ")})`,
   );
 }
 

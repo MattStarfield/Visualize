@@ -8,6 +8,17 @@ import {
   isBadTelemetryValue,
   parseArgs,
   parseStudioConfigFromHtml,
+  PAGE_SIZE_LIMIT,
+  checkChromeOverlap,
+  checkClickKeepsInputs,
+  checkControlsInViewport,
+  checkNarrationDecode,
+  checkNarrationStart,
+  checkPageSize,
+  checkTextFloor,
+  clipSteps,
+  diffParams,
+  expectedPhoneHint,
 } from "./check-studio.mjs";
 
 describe("check-studio — Telemetry Hygiene (isBadTelemetryValue)", () => {
@@ -263,5 +274,101 @@ const STUDIO_CONFIG = {"title":"Demo; Test","steps":[{"step":0,"narration":"A; B
       fast: true,
       allSteps: true,
     });
+  });
+});
+
+describe("phone, narration and variant-click checks", () => {
+  it("fails a page over the 8 MiB limit, naming both numbers", () => {
+    assert.equal(PAGE_SIZE_LIMIT, 8388608);
+    assert.deepEqual(checkPageSize(8388608), []);
+    const [msg] = checkPageSize(8388609);
+    assert.match(msg, /8388609 bytes, over the 8388608-byte limit/);
+  });
+
+  it("fails a step whose clip did not start, and ignores steps without a clip", () => {
+    const failures = checkNarrationStart(
+      [
+        { step: 0, hasClip: true, started: true },
+        { step: 1, hasClip: false, started: false },
+        { step: 2, hasClip: true, started: false, status: "failed", error: "NotSupportedError" },
+        { step: 3, hasClip: true, started: false, status: "no play() call" },
+      ],
+      "Chrome/147",
+    );
+    assert.deepEqual(failures, [
+      "narration step 2: clip did not start (failed NotSupportedError) in Chrome/147",
+      "narration step 3: clip did not start (no play() call) in Chrome/147",
+    ]);
+  });
+
+  it("fails a narration payload that does not load", () => {
+    assert.deepEqual(checkNarrationDecode([{ variant: "b", step: 1, type: "audio/mpeg", ok: true }]), []);
+    assert.deepEqual(checkNarrationDecode([{ variant: "b", step: 1, type: "audio/mp4", ok: false, code: 4 }], "UA"), [
+      "narration b step 1: corrupt audio/mp4 (error 4) in UA",
+    ]);
+  });
+
+  it("finds the steps with a clip in pooled and inline voices", () => {
+    const pooled = { pool: [{ type: "audio/mpeg", audio: "AA" }], variants: { a: [{ src: 0 }, null, { src: 7 }] } };
+    assert.deepEqual(clipSteps(pooled, "a", 3), [true, false, false]);
+    const inline = { variants: { a: [{ audio: "AA" }, { audio: "" }] } };
+    assert.deepEqual(clipSteps(inline, "a", 3), [true, false, false]);
+    assert.deepEqual(clipSteps(null, "a", 2), [false, false]);
+  });
+
+  it("fails controls outside the viewport or smaller than 32 x 32", () => {
+    const failures = checkControlsInViewport(
+      [
+        { name: "play", x: 10, y: 800, w: 44, h: 36 },
+        { name: "Reset", x: 631, y: 792, w: 34, h: 34 },
+        { name: "theme", x: 300, y: 8, w: 66, h: 30 },
+      ],
+      { width: 393, height: 852 },
+    );
+    assert.deepEqual(failures, [
+      "Reset is outside the viewport (631,792 34x34 in 393x852)",
+      "theme is 66x30, under 32x32",
+    ]);
+  });
+
+  it("fails parts of the player that overlap", () => {
+    const failures = checkChromeOverlap([
+      { name: "title", x: 10, y: 10, w: 300, h: 30 },
+      { name: "telemetry", x: 240, y: 12, w: 140, h: 28 },
+      { name: "dock", x: 8, y: 790, w: 377, h: 50 },
+    ]);
+    assert.deepEqual(failures, ["title overlaps telemetry by 70x28px"]);
+  });
+
+  it("holds diagram labels to the 8 px floor and requires at least one", () => {
+    assert.deepEqual(checkTextFloor([{ text: "#1", px: 8 }, { text: "slot", px: 11.2 }]), []);
+    assert.deepEqual(checkTextFloor([{ text: "archive  drop", px: 6.02 }]), ['"archive drop" at 6.0px (min 8)']);
+    assert.deepEqual(checkTextFloor([]), ["no diagram label is rendered"]);
+  });
+
+  it("picks the phone hint from the phone view and the orientation", () => {
+    assert.equal(expectedPhoneHint(true, "landscape"), "Turn your phone upright for a larger diagram");
+    assert.equal(expectedPhoneHint(false, "portrait"), "Made for a larger screen: turn your phone sideways or pinch to zoom");
+    assert.equal(expectedPhoneHint(true, "portrait"), "Pinch to zoom, drag to move");
+    assert.equal(expectedPhoneHint(false, "landscape"), "Pinch to zoom, drag to move");
+  });
+
+  it("fails a variant click that changes the step's own inputs", () => {
+    assert.deepEqual(diffParams({ a: 1, b: [1] }, { b: [1], a: 1 }), []);
+    assert.deepEqual(diffParams({ a: 1, level: 5 }, { a: 1, level: 8, extra: 0 }), ["extra", "level"]);
+    const failures = checkClickKeepsInputs([
+      { step: 0, variant: "x", clicked: { level: 5 }, seeked: { level: 5 } },
+      { step: 1, variant: "y", clicked: { level: 5, mode: 2 }, seeked: { level: 8, mode: 2 } },
+      { step: 2, variant: "y", unclickable: "covered by studio-canvas" },
+    ]);
+    assert.deepEqual(failures, [
+      "step 1 variant y: a click changed the step's inputs (level)",
+      "step 2 variant y: the variant button is not clickable (covered by studio-canvas)",
+    ]);
+  });
+
+  it("reads the last STUDIO_CONFIG in a page", () => {
+    const html = `<script>const STUDIO_CONFIG = {"a":1};</script><script>const STUDIO_CONFIG = {"phoneView":true,"voice":{"t":"}{"}};\n(</script>`;
+    assert.deepEqual(parseStudioConfigFromHtml(html), { phoneView: true, voice: { t: "}{" } });
   });
 });

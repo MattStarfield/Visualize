@@ -20,6 +20,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { findStudioConfigSpan, readStudioConfig } from "./lib/studio-config.mjs";
 
 const LETTER = {
   A: "ay", B: "bee", C: "see", D: "dee", E: "ee", F: "eff", G: "jee",
@@ -70,50 +71,15 @@ function parseArgs(argv) {
  * Extract the serialized STUDIO_CONFIG JSON literal from a built Studio HTML file.
  */
 export function extractStudioConfigFromHtml(html) {
-  const markerRe = /\bconst\s+STUDIO_CONFIG\s*=\s*/g;
-  let lastMatch = null;
-  let m;
-  while ((m = markerRe.exec(html))) {
-    lastMatch = m;
-  }
-  if (!lastMatch) {
-    throw new Error("Could not find `const STUDIO_CONFIG = ...` in the provided HTML file.");
-  }
-
-  let idx = lastMatch.index + lastMatch[0].length;
-  while (idx < html.length && /\s/.test(html[idx])) idx += 1;
-  if (html[idx] !== "{") {
-    throw new Error("STUDIO_CONFIG in HTML does not start with a JSON object `{`.");
-  }
-
-  let depth = 0;
-  let inStr = false;
-  let escaped = false;
-  let end = -1;
-
-  for (let i = idx; i < html.length; i++) {
-    const ch = html[i];
-    if (inStr) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inStr = false;
-      continue;
+  if (!findStudioConfigSpan(html)) {
+    if (!/\bconst\s+STUDIO_CONFIG\s*=/.test(String(html))) {
+      throw new Error("Could not find `const STUDIO_CONFIG = ...` in the provided HTML file.");
     }
-    if (ch === '"') inStr = true;
-    else if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) {
-        end = i + 1;
-        break;
-      }
-    }
+    throw new Error("STUDIO_CONFIG in HTML is not a complete JSON object.");
   }
-
-  if (end < 0) {
-    throw new Error("Unterminated STUDIO_CONFIG JSON object in HTML.");
-  }
-  return JSON.parse(html.slice(idx, end));
+  const config = readStudioConfig(html);
+  if (!config) throw new Error("STUDIO_CONFIG in HTML is not valid JSON.");
+  return config;
 }
 
 export function normalizeDisplayText(raw) {
