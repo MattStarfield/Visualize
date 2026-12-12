@@ -158,6 +158,34 @@ node scripts/studio-review.mjs verify dist/<slug>.html --review <dir>/review.jso
 
 `studio-review.mjs verify` fails if `"reviewer"` is not `"independent"`, if `round` exceeds `max_rounds = 2`, if `htmlSha256`, `modelSha256`, or any entry in `shotSha256s` is stale/mismatched after edits, if either `conceptual.status` or `visual.status` is not `"pass"`, or if any item remains in `conceptual.blockers` or `visual.blockers`.
 
+### 4.5 Content hash
+
+The **content hash** of a page is the SHA-256 of the page with the value of `STUDIO_CONFIG.voice`
+replaced by `null`, byte for byte otherwise (`scripts/lib/content-hash.mjs`, `computeContentSha256`).
+`voice` is always the last key of `STUDIO_CONFIG`, and the voice step changes nothing else, so a
+reviewed page and the same page after Stage 5 have the same content hash. For a page without
+narration the content hash equals the page's plain SHA-256.
+
+`studio-review.mjs brief` records it as `contentSha256`, and `check-studio.mjs --shots` writes it into
+its pass stamp together with the SHA-256 of every PNG it wrote (`shotSha256s`). A `review.json` that
+records `contentSha256` is verified by it:
+
+- the live page's content hash must equal `contentSha256`, so any edit outside the narration fails;
+- every narration clip's `text` must be its step's narration in display form
+  (`normalizeDisplayText`), with one clip per step in the list each variant plays, because a voiced
+  page shows the clip text as the caption; a `null` clip is accepted only on a step with nothing to
+  speak;
+- `--shots` is required, the stamp must record the same content hash, and for every shot the stamp's
+  hash, the review's hash and the live file's hash must be equal. File times are not used: any
+  rebuild, the voice step included, makes the page newer than its screenshots.
+
+So `verify` passes again after Stage 5, against the voiced page and the reviewed shots. Never give the
+post-voice gate `--shots`: it would re-shoot the reviewed frames. A `review.json` without
+`contentSha256` is verified as before, by the raw page hash and file times.
+
+A page without voice shows each caption in the same display form as a voiced page, so the captions
+the verifiers read are the captions the learner reads.
+
 ---
 
 ## Stage 5 — Final Kokoro Voiceover, Final Build & Final Fast Gate (~30s)

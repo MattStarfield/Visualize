@@ -436,10 +436,22 @@ function directorRuntime(CONFIG, externalSimModel) {
     state.telemetrySnapshot = snap;
   }
 
+  // The narration as a caption: a `[shown|spoken]` marker keeps its shown half and `{X}` keeps X,
+  // exactly as studio-voice's normalizeDisplayText writes a clip's text. So a page without voice
+  // shows the captions a voiced page shows, and reviewers read what learners read. (Inside the
+  // runtime, because the runtime is serialized with toString() and can import nothing.)
+  function displayText(raw) {
+    return String(raw ?? "")
+      .replace(/\[([^\]|]+)\|[^\]]+\]/g, "$1")
+      .replace(/\{([^}]+)\}/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function updateSubtitle() {
     const step = STEPS[state.step];
     const clip = getVoiceClip(state.step, state.variant);
-    const text = (clip && clip.text) || step?.narration || step?.title || "";
+    const text = (clip && clip.text) || displayText(step?.narration) || step?.title || "";
     if (subtitleTextEl) subtitleTextEl.textContent = text;
     if (subtitleBtn) {
       subtitleBtn.dataset.collapsed = String(state.captionsCollapsed);

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { studioPage, esc } from "./director.mjs";
+import { normalizeDisplayText } from "../../scripts/studio-voice.mjs";
 
 const sampleSpec = () => ({
   title: "High-Bypass Turbofan",
@@ -392,6 +393,7 @@ function runRuntime(spec, opts = {}) {
   return {
     api: windowMock.__studio,
     errors,
+    el: (id) => ids.get(id),
     stepFrame(deltaMs) {
       nowMs += deltaMs;
       const cb = rafCallback;
@@ -551,4 +553,44 @@ test("3-arg simModel(params, variant, t) receives live elapsed seconds on tick w
   r2.stepFrame(16);
   r2.stepFrame(16);
   assert.equal(r2.sandbox.__sim2Count, countAfterInit);
+});
+
+// The unvoiced caption is the narration in display form, the same text studio-voice writes into a
+// clip, so reviewers of an unvoiced page read the captions a learner of the voiced page reads.
+const CAPTION_CASES = [
+  "Press [LM74800|L M seven four eight hundred] now.",
+  "Check {N}1 and {Q} twice.",
+  "  Spaces   and\nnew lines  ",
+  "Plain narration with [a bracket] and a {brace pair}.",
+  "Two markers: [2.5 mm|two and a half millimeters] and [U1|U one].",
+  "",
+];
+
+test("an unvoiced page shows each step's narration in display form, as normalizeDisplayText does", () => {
+  const spec = sampleSpec();
+  spec.steps = CAPTION_CASES.map((narration, i) => ({
+    ...spec.steps[0],
+    step: i,
+    tab: `S${i}`,
+    title: `Title ${i}`,
+    narration,
+    tryOut: null,
+  }));
+  delete spec.voice;
+  const rt = runRuntime(spec);
+  CAPTION_CASES.forEach((narration, i) => {
+    rt.api.seekStep(i);
+    const shown = rt.el("sd-subtitle-text").textContent;
+    assert.equal(shown, normalizeDisplayText(narration) || `Title ${i}`, `step ${i}`);
+  });
+});
+
+test("the runtime's caption function is a copy of normalizeDisplayText", () => {
+  const html = studioPage(sampleSpec());
+  const m = extractInlineScript(html).match(/function displayText\(raw\) \{([\s\S]*?)\n  \}/);
+  assert.ok(m, "the runtime defines displayText");
+  const displayText = new Function("raw", m[1]);
+  for (const text of [...CAPTION_CASES, null, undefined, 7, "[x|y]{z}"]) {
+    assert.equal(displayText(text), normalizeDisplayText(text), JSON.stringify(text));
+  }
 });
