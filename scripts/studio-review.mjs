@@ -3,7 +3,6 @@
 //
 //   node scripts/studio-review.mjs brief <page.html> --shots <shotsDir> [--model <model.mjs>] [--out <review.json>] [--round <1|2>]
 //                                        [--facts <facts-pack.md>] [--model-table <model-table.json>]
-//                                        [--facts <facts-pack.md>] [--model-table <model-table.json>]
 //   node scripts/studio-review.mjs verify <page.html> --review <review.json> [--shots <shotsDir>] [--model <model.mjs>]
 //
 // `brief` emits two ready-to-send fresh-context verifier prompts (Concept & Physics Auditor +

@@ -808,7 +808,7 @@ function pinVoice(cfg, edit = {}) {
   return { voice: "af_heart", variants: { busy: clips, quiet: clips.map((c) => (c ? { ...c } : null)) } };
 }
 
-// Sub D's pooled shape: { voice, pool: [{ type, audio }], variants: { [name]: [{ duration, text, src } | null] } }.
+// The pooled shape (one clip per distinct text): { voice, pool: [{ type, audio }], variants: { [name]: [{ duration, text, src } | null] } }.
 function pooledVoice(cfg) {
   const pool = [];
   const list = cfg.steps.map((s) => {
@@ -1004,7 +1004,7 @@ describe("verify by content hash (a review that records contentSha256)", () => {
     assert.match(cli, /content sha256: [0-9a-f]{12}/);
   });
 
-  it("passes Sub D's pooled voice shape", () => {
+  it("passes the pooled voice shape", () => {
     const c = voicedCase("content-pooled", pooledVoice);
     assert.deepEqual(verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir }).errors, []);
   });
