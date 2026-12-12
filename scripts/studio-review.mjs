@@ -438,6 +438,7 @@ export function buildReviewBrief({
     manifest
       ? "  4. Clean figure-ground contrast and crisp legibility in BOTH the light and the dark tiles."
       : "  4. Clean figure-ground contrast and crisp legibility in BOTH light (step0-light.png) and dark (step0-dark.png) modes.",
+    "  5. Every lane, arrow, thread and leader starts and ends on the element it connects (its edge or anchor dot), not on a label or in empty space; one that stops short or overshoots is a blocker.",
     "",
     "Return JSON ONLY for the `visual` section:",
     '  { "status": "pass" | "fail", "summary": "...", "blockers": [...], "nits": [...] }',

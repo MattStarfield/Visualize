@@ -1166,6 +1166,7 @@ describe("review shots in the brief and in verify (manifest)", () => {
     assert.ok(v2.indexOf("Open a full-size tile") < v2.indexOf("review/step0-v0-light.png"));
     assert.ok(!v2.includes("mid-focus.png") && !v2.includes("step0-dark.png"));
     assert.match(v2, /In dark mode \(the dark-theme tiles\)/);
+    assert.match(v2, /5\. Every lane, arrow, thread and leader starts and ends on the element it connects \(its edge or anchor dot\), not on a label or in empty space; one that stops short or overshoots is a blocker\./);
     const cli = execFileSync("node", [STUDIO_REVIEW, "brief", c.htmlPath, "--shots", c.shotsDir, "--facts", facts, "--model-table", join(c.shotsDir, "review/model-table.json")], { encoding: "utf8" });
     assert.match(cli, /Review shots: 10 tiles in 2 sheets/);
     assert.match(cli, /Facts pack: /);

@@ -157,7 +157,8 @@ freshness by the hashes the gate recorded, and changes the prompts:
   told to treat the model's header as an unverified claim (a document line alone does not verify a
   claim) and that it may read beyond the facts pack.
 - Verifier 2 gets every sheet first, then the full-size tiles, to open only to inspect a suspected
-  defect.
+  defect. Its checklist also asks that every lane, arrow, thread and leader start and end on the element
+  it connects, not on a label or in empty space.
 
 The schema also has `dispatch` (how the verifiers were started) and a `model` per section (the model
 each verifier ran on), so the record shows who reviewed.
