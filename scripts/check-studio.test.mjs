@@ -8,7 +8,13 @@ import {
   isBadTelemetryValue,
   parseArgs,
   parseStudioConfigFromHtml,
+  reviewTilePlan,
+  REVIEW_VIEWPORT,
 } from "./check-studio.mjs";
+import { sheetLayout, sheetHtml } from "./lib/contact-sheet.mjs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 describe("check-studio — Telemetry Hygiene (isBadTelemetryValue)", () => {
   it("catches blank, whitespace-only, question-mark placeholders, and NaN/undefined/Infinity", () => {
@@ -255,13 +261,78 @@ const STUDIO_CONFIG = {"title":"Demo; Test","steps":[{"step":0,"narration":"A; B
     assert.equal(parsed.steps[0].narration, "A; B; {C}");
   });
 
-  it("parses --shots, --fast, and --all-steps flags cleanly", () => {
-    const args = parseArgs(["dist/demo.html", "--shots", "/tmp/shots", "--fast", "--all-steps"]);
+  it("parses --shots, --fast, --all-steps and --review-shots flags cleanly", () => {
+    const args = parseArgs(["dist/demo.html", "--shots", "/tmp/shots", "--fast", "--all-steps", "--review-shots"]);
     assert.deepEqual(args, {
       file: "dist/demo.html",
       shotsDir: "/tmp/shots",
       fast: true,
       allSteps: true,
+      reviewShots: true,
     });
+    assert.equal(parseArgs(["dist/demo.html"]).reviewShots, false);
+  });
+
+  it("refuses --review-shots without --shots", () => {
+    assert.throws(() => parseArgs(["dist/demo.html", "--review-shots"]), /--review-shots needs --shots/);
+  });
+});
+
+describe("check-studio — review shots and contact sheets", () => {
+  const tiles = (n, theme = "light") =>
+    Array.from({ length: n }, (_, i) => ({ file: `t${i}.png`, theme }));
+
+  it("puts 1, 4, 5 and 16 tiles on 2x2 sheets", () => {
+    const one = sheetLayout(tiles(1));
+    assert.deepEqual(one.map((s) => [s.tiles.length, s.cols, s.rows]), [[1, 1, 1]]);
+    const four = sheetLayout(tiles(4));
+    assert.deepEqual(four.map((s) => [s.tiles.length, s.cols, s.rows]), [[4, 2, 2]]);
+    assert.deepEqual(four[0].tiles.map((t) => t.cell), [0, 1, 2, 3]);
+    const five = sheetLayout(tiles(5));
+    assert.deepEqual(five.map((s) => [s.tiles.length, s.cols, s.rows]), [[4, 2, 2], [1, 1, 1]]);
+    const sixteen = sheetLayout(tiles(16));
+    assert.equal(sixteen.length, 4);
+    assert.ok(sixteen.every((s) => s.cols * REVIEW_VIEWPORT.width <= 2560 && s.rows * REVIEW_VIEWPORT.height <= 1600));
+  });
+
+  it("starts a new sheet at the light-to-dark boundary", () => {
+    const sheets = sheetLayout([...tiles(3, "light"), ...tiles(2, "dark")]);
+    assert.deepEqual(sheets.map((s) => s.tiles.map((t) => t.theme)), [["light", "light", "light"], ["dark", "dark"]]);
+    assert.deepEqual(sheets.map((s) => [s.cols, s.rows]), [[2, 2], [2, 1]]);
+  });
+
+  it("plans every step of every variant in light, the first and last step in dark", () => {
+    const plan = reviewTilePlan({ stepCount: 6, variantNames: ["busy", "quiet"] });
+    const light = plan.filter((t) => t.theme === "light");
+    const dark = plan.filter((t) => t.theme === "dark");
+    assert.equal(light.length, 12);
+    assert.deepEqual(dark.map((t) => [t.variant, t.step]), [["busy", 0], ["busy", 5], ["quiet", 0], ["quiet", 5]]);
+    assert.deepEqual(light.slice(0, 7).map((t) => [t.variant, t.step]), [
+      ["busy", 0], ["busy", 1], ["busy", 2], ["busy", 3], ["busy", 4], ["busy", 5], ["quiet", 0],
+    ]);
+    assert.equal(light[7].file, "review/step1-v1-light.png");
+    const sheets = sheetLayout(plan);
+    assert.deepEqual(sheets.map((s) => `${s.tiles[0].theme}:${s.tiles.length}`), ["light:4", "light:4", "light:4", "dark:4"]);
+  });
+
+  it("counts a page without variants as one variant named default, and one step once in dark", () => {
+    const plan = reviewTilePlan({ stepCount: 1, variantNames: [] });
+    assert.deepEqual(plan.map((t) => [t.file, t.variant, t.theme]), [
+      ["review/step0-v0-light.png", "default", "light"],
+      ["review/step0-v0-dark.png", "default", "dark"],
+    ]);
+  });
+
+  it("escapes captions in the sheet page", () => {
+    const dir = mkdtempSync(join(tmpdir(), "viz-sheet-"));
+    try {
+      const png = join(dir, "a.png");
+      writeFileSync(png, Buffer.from("89504e470d0a1a0a", "hex"));
+      const html = sheetHtml({ cols: 1, rows: 1, tiles: [{ path: png, caption: 'step 0 · <img src=x onerror=1> · "q"' }] }, { tileWidth: 1280, tileHeight: 800 });
+      assert.match(html, /step 0 · &lt;img src=x onerror=1&gt; · &quot;q&quot;/);
+      assert.match(html, /grid-template-columns:repeat\(1,1280px\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

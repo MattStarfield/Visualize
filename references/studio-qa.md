@@ -81,6 +81,24 @@ node <dir>/build.mjs && node scripts/check-studio.mjs dist/<slug>.html --shots <
 
 ---
 
+### Review shots and contact sheets (`--review-shots`)
+
+`--review-shots` (with `--shots`) also writes `<dir>/shots/review/`, so the verifiers see the whole lesson
+rather than four frames:
+
+- every step of every variant at 1280 × 800 in light theme, and step 0 and the last step of every
+  variant in dark theme (a page without variants counts as one variant named `default`); each
+  variant is shot on a freshly loaded page, variant first, then each step;
+- contact sheets: up to four tiles in a 2 × 2 sheet (`sheet-NN.png`, at most 2560 × 1600); each tile
+  carries a 20 px caption strip (`step k · variant · theme`), and light and dark tiles never share a
+  sheet;
+- `manifest.json`: every tile (file, step, variant, theme, viewport, sheet, cell, SHA-256) and every
+  sheet with its SHA-256. The pass stamp records the manifest's SHA-256.
+
+At the size a vision model reads an image, a 2 × 2 sheet keeps each tile at about 95% of its CSS-pixel
+size, so four tiles cost about what one full-resolution frame costs. The full-size tiles stay beside
+the sheets for zooming in. A `--shots` run deletes `review/` first.
+
 ## Stage 4 — MANDATORY 2 Parallel Fresh-Context Final Verifiers (Zero Self-Review)
 
 > **HARD RULE:** The Builder MUST NEVER self-review. After Stage 3 exits `0`, generate the verifier briefs and dispatch **both** fresh-context, read-only verifiers **in parallel** before recording voiceover.
@@ -92,6 +110,19 @@ node scripts/studio-review.mjs brief dist/<slug>.html --shots <dir>/shots --mode
 ```
 
 This prints the exact `htmlSha256`, `modelSha256`, and `shotSha256s` along with two ready-to-send prompts for the independent verifiers.
+
+With review shots (`check-studio.mjs --shots --review-shots`), the brief covers every tile and sheet
+(`shotSha256s` holds them all, and `manifestSha256` binds `review/manifest.json`), judges their
+freshness by the hashes the gate recorded, and changes the prompts:
+
+- Verifier 1 gets the light-theme contact sheets; with `--model-table <file>` (by default
+  `<shots>/review/model-table.json` when it exists), a table of the model's values that the verifier
+  need not recompute; and with `--facts <file>`, the sources the model cites, quoted. Verifier 1 is
+  told to treat the model's header comment as an unverified claim (a document line alone does not
+  verify a claim) and that it may read beyond the facts file.
+- Verifier 2 gets every sheet first, then the full-size tiles, to open only to inspect a suspected
+  defect. Its checklist also asks that every lane, arrow, thread and leader start and end on the element
+  it connects, not on a label or in empty space.
 
 ### 4.2 Dispatch Both Fresh Verifiers in Parallel (Cross-Harness)
 
@@ -157,6 +188,12 @@ node scripts/studio-review.mjs verify dist/<slug>.html --review <dir>/review.jso
 ```
 
 `studio-review.mjs verify` fails if `"reviewer"` is not `"independent"`, if `round` exceeds `max_rounds = 2`, if `htmlSha256`, `modelSha256`, or any entry in `shotSha256s` is stale/mismatched after edits, if either `conceptual.status` or `visual.status` is not `"pass"`, or if any item remains in `conceptual.blockers` or `visual.blockers`.
+
+When the shots folder holds `review/manifest.json` (or the review records `manifestSha256`), `verify`
+also requires that the manifest matches the review's and the stamp's `manifestSha256`, that every
+tile and sheet still matches the manifest and the review's `shotSha256s`, and that the tiles are
+exactly every step of every variant in light theme plus step 0 and the last step of every variant in
+dark theme. A shot name that is not a plain relative path inside the shots folder is refused.
 
 ---
 

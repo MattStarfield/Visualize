@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // Automated Headless Chrome Visual QA & Strict Content Correctness Gate for Studio pages.
 //
-//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]
+//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--review-shots]
+//
+// --review-shots (needs --shots) also writes <shots>/review/: every step of every variant at
+// 1280x800 in light theme, step 0 and the last step of every variant in dark theme, contact sheets of
+// at most four tiles, and manifest.json listing every tile and sheet with its SHA-256.
 //
 // Exits 0 with "studio: passed" when every invariant holds, or exits 1 listing every failure.
 
@@ -11,6 +15,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
+import { renderSheet, sheetLayout } from "./lib/contact-sheet.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
@@ -339,6 +344,7 @@ export function parseArgs(argv) {
   let shotsDir = null;
   let fast = false;
   let allSteps = false;
+  let reviewShots = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--shots") {
@@ -347,16 +353,19 @@ export function parseArgs(argv) {
       fast = true;
     } else if (arg === "--all-steps") {
       allSteps = true;
+    } else if (arg === "--review-shots") {
+      reviewShots = true;
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
+        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--review-shots]",
       );
       process.exit(0);
     } else if (!arg.startsWith("--") && !file) {
       file = arg;
     }
   }
-  return { file, shotsDir, fast, allSteps };
+  if (reviewShots && !shotsDir) throw new Error("--review-shots needs --shots <dir>");
+  return { file, shotsDir, fast, allSteps, reviewShots };
 }
 
 async function launchStudioChrome() {
@@ -480,6 +489,159 @@ async function restoreInitialState(page, defaultVariant) {
   await settleFrames(page, 4);
 }
 
+function installRejectionProbe() {
+  window.__studioQaRejections = [];
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev?.reason;
+    window.__studioQaRejections.push(
+      reason && typeof reason === "object" && "message" in reason
+        ? String(reason.message)
+        : String(reason),
+    );
+  });
+}
+
+export const NAV_TIMEOUT_MS = 20000;
+export const REVIEW_DIR = "review";
+export const REVIEW_VIEWPORT = Object.freeze({ label: "1280x800", width: 1280, height: 800 });
+
+// The review tiles in sheet order: light tiles by variant then step, then dark tiles (step 0 and the
+// last step of each variant). A page without variants counts as one variant named "default". File
+// names use the variant's index, because variant names are free text.
+export function reviewTilePlan({ stepCount, variantNames }) {
+  const variants = variantNames.length ? variantNames : ["default"];
+  const last = Math.max(0, stepCount - 1);
+  const light = [];
+  const dark = [];
+  variants.forEach((variant, vi) => {
+    for (let k = 0; k < stepCount; k++) {
+      light.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-light.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: REVIEW_VIEWPORT.label });
+    }
+    for (const k of last > 0 ? [0, last] : [0]) {
+      dark.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-dark.png`, step: k, variant, variantIndex: vi, theme: "dark", viewport: REVIEW_VIEWPORT.label });
+    }
+  });
+  return [...light, ...dark];
+}
+
+// Captures the review tiles, each variant on a freshly loaded page (the player keeps a solved
+// challenge solved across variants, so a reused page would show "Verified" in later shots), then the
+// contact sheets and review/manifest.json. Returns { failures, files, tileCount, sheetCount,
+// manifestSha256 }; `files` are every PNG written.
+async function captureReviewShots(browser, url, { shotsDir, parsedConfig }) {
+  const failures = [];
+  const files = [];
+  const reviewDir = join(shotsDir, REVIEW_DIR);
+  rmSync(reviewDir, { recursive: true, force: true });
+  mkdirSync(reviewDir, { recursive: true });
+
+  const stepCount = Array.isArray(parsedConfig?.steps) ? parsedConfig.steps.length : 0;
+  const variantNames = (Array.isArray(parsedConfig?.variants) ? parsedConfig.variants : [])
+    .map((v) => String(v?.name ?? ""))
+    .filter(Boolean);
+  const plan = reviewTilePlan({ stepCount, variantNames });
+
+  async function shootVariant(vp, vi, tiles) {
+    const page = await browser.newPage();
+    const errs = [];
+    page.on("pageerror", (err) => errs.push(`pageerror: ${err?.message ?? String(err)}`));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errs.push(`console.error: ${msg.text()}`);
+    });
+    try {
+      await page.evaluateOnNewDocument(installRejectionProbe);
+      await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 1 });
+      await page.goto(url, { waitUntil: "load", timeout: NAV_TIMEOUT_MS });
+      await page.waitForFunction(() => Boolean(window.__studio), { timeout: 6000 });
+      await page.evaluate(() => document.fonts?.ready).catch(() => {});
+      await settleFrames(page, 6);
+      // The variant first, then each step: the step's own inputs then hold under the variant.
+      if (variantNames.length) {
+        await page.evaluate((name) => window.__studio.setVariant(name), variantNames[vi]);
+      }
+      for (const tile of tiles) {
+        await page.evaluate(
+          ({ step, theme }) => {
+            window.__studio.toggleControls?.(false);
+            window.__studio.setTheme(theme);
+            window.__studio.seekStep(step);
+          },
+          tile,
+        );
+        await waitForTransition(page, 380);
+        const full = join(shotsDir, tile.file);
+        await page.screenshot({ path: full });
+        files.push(full);
+      }
+      const rejections = await page.evaluate(() => window.__studioQaRejections || []);
+      for (const r of rejections) errs.push(`unhandledrejection: ${r}`);
+    } finally {
+      await page.close();
+    }
+    for (const e of errs) failures.push(`[review ${vp.label} variant ${vi}] ${e}`);
+  }
+
+  const variantCount = Math.max(1, variantNames.length);
+  for (let vi = 0; vi < variantCount; vi++) {
+    await shootVariant(REVIEW_VIEWPORT, vi, plan.filter((t) => t.variantIndex === vi));
+  }
+
+  const caption = (t) => `step ${t.step} · ${t.variant} · ${t.theme}`;
+  const withPaths = (tiles) => tiles.map((t) => ({ ...t, path: join(shotsDir, t.file), caption: caption(t) }));
+  const manifestTiles = [];
+  const manifestSheets = [];
+  const sheetSets = [{ tiles: plan, vp: REVIEW_VIEWPORT, perSheet: 4, cols: 2, prefix: "sheet" }];
+  for (const set of sheetSets) {
+    const sheets = sheetLayout(withPaths(set.tiles), { perSheet: set.perSheet, cols: set.cols });
+    for (let n = 0; n < sheets.length; n++) {
+      const sheet = sheets[n];
+      const file = `${REVIEW_DIR}/${set.prefix}-${String(n + 1).padStart(2, "0")}.png`;
+      const full = join(shotsDir, file);
+      await renderSheet(browser, sheet, full, { tileWidth: set.vp.width, tileHeight: set.vp.height, navTimeoutMs: NAV_TIMEOUT_MS });
+      files.push(full);
+      manifestSheets.push({
+        file,
+        viewport: set.vp.label,
+        cols: sheet.cols,
+        rows: sheet.rows,
+        sha256: createHash("sha256").update(readFileSync(full)).digest("hex"),
+        tiles: sheet.tiles.map((t) => t.file),
+      });
+      for (const t of sheet.tiles) {
+        manifestTiles.push({
+          file: t.file,
+          step: t.step,
+          variant: t.variant,
+          variantIndex: t.variantIndex,
+          theme: t.theme,
+          viewport: t.viewport,
+          sheet: file,
+          cell: t.cell,
+          sha256: createHash("sha256").update(readFileSync(t.path)).digest("hex"),
+        });
+      }
+    }
+  }
+
+  const manifest = {
+    schema_version: 1,
+    viewport: REVIEW_VIEWPORT.label,
+    steps: stepCount,
+    variants: variantNames.length ? variantNames : ["default"],
+    tiles: manifestTiles,
+    sheets: manifestSheets,
+  };
+  const manifestText = JSON.stringify(manifest, null, 2) + "\n";
+  writeFileSync(join(reviewDir, "manifest.json"), manifestText);
+  return {
+    failures,
+    files,
+    tileCount: manifestTiles.length,
+    sheetCount: manifestSheets.length,
+    manifestSha256: createHash("sha256").update(manifestText).digest("hex"),
+  };
+}
+
 async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig }) {
   const failures = [];
   const savedShots = [];
@@ -498,17 +660,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     }
   });
 
-  await page.evaluateOnNewDocument(() => {
-    window.__studioQaRejections = [];
-    window.addEventListener("unhandledrejection", (ev) => {
-      const reason = ev?.reason;
-      window.__studioQaRejections.push(
-        reason && typeof reason === "object" && "message" in reason
-          ? String(reason.message)
-          : String(reason),
-      );
-    });
-  });
+  await page.evaluateOnNewDocument(installRejectionProbe);
 
   await page.setViewport({ width: vp.width, height: vp.height, deviceScaleFactor: 2 });
 
@@ -1006,7 +1158,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
 }
 
 async function main() {
-  const { file, shotsDir, fast, allSteps } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, reviewShots } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
       "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
@@ -1023,6 +1175,15 @@ async function main() {
   const html = readFileSync(absFile, "utf8");
   const parsedConfig = parseStudioConfigFromHtml(html);
 
+  // Remove the previous pass stamp and review folder first, so no failure leaves a stamp or review
+  // shots from an earlier run beside new shots.
+  const absShotsDir = shotsDir ? resolve(shotsDir) : null;
+  const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
+  if (stampPath) {
+    rmSync(stampPath, { force: true });
+    rmSync(join(absShotsDir, REVIEW_DIR), { recursive: true, force: true });
+  }
+
   const url = pathToFileURL(absFile).href;
   const viewports = fast
     ? [{ label: "1440x900", width: 1440, height: 900 }]
@@ -1034,6 +1195,7 @@ async function main() {
   const browser = await launchStudioChrome();
   const allFailures = [];
   let savedShots = [];
+  let review = null;
   let stepsSummary = 0;
   let variantsSummary = 0;
 
@@ -1052,8 +1214,18 @@ async function main() {
         variantsSummary = res.variantNames.length;
       }
     }
+    if (reviewShots) {
+      review = await captureReviewShots(browser, url, { shotsDir: absShotsDir, parsedConfig });
+      allFailures.push(...review.failures);
+    }
   } finally {
     await browser.close();
+  }
+
+  if (review) {
+    console.log(
+      `studio: review shots: ${review.tileCount} tiles in ${review.sheetCount} sheets (${join(absShotsDir, REVIEW_DIR, "manifest.json")})`,
+    );
   }
 
   if (savedShots.length) {
@@ -1066,9 +1238,6 @@ async function main() {
     console.log("  4. Mid-step focus & progressive reveal: non-focus parts dim cleanly while focal parts pop with accent tint.");
     console.log("  5. Final step & challenge card: floating challenge card stays clear of the primary visual focal point.");
   }
-
-  const absShotsDir = shotsDir ? resolve(shotsDir) : null;
-  const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
 
   if (allFailures.length) {
     if (stampPath) {
@@ -1087,6 +1256,7 @@ async function main() {
         {
           status: "passed",
           htmlSha256,
+          ...(review ? { manifestSha256: review.manifestSha256 } : {}),
           file: absFile,
           steps: stepsSummary,
           variants: variantsSummary,
