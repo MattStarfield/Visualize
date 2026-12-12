@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
@@ -12,6 +12,9 @@ import {
   buildReviewBrief,
   computeFileSha256,
   computeHtmlSha256,
+  REVIEW_MANIFEST,
+  expectedReviewTiles,
+  readReviewManifest,
   shotPath,
   verifyReviewFile,
 } from "./studio-review.mjs";
@@ -831,6 +834,45 @@ function contentReview(html, shotSha256s, extra = {}) {
   };
 }
 
+// What check-studio.mjs --shots --review-shots writes: the four frames, the review tiles for every
+// step of every variant, one sheet per theme, the manifest, and a stamp binding all of them.
+function writeContentShots(shotsDir, html, cfg, { dropTile = null } = {}) {
+  const shas = writeFreshShots(shotsDir, -60_000, html);
+  mkdirSync(join(shotsDir, "review"), { recursive: true });
+  const variants = cfg.variants?.length ? cfg.variants.map((v) => v.name) : ["default"];
+  const last = cfg.steps.length - 1;
+  const tiles = [];
+  variants.forEach((variant, vi) => {
+    cfg.steps.forEach((_, k) => tiles.push({ file: `review/step${k}-v${vi}-light.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: "1280x800" }));
+    for (const k of last > 0 ? [0, last] : [0]) {
+      tiles.push({ file: `review/step${k}-v${vi}-dark.png`, step: k, variant, variantIndex: vi, theme: "dark", viewport: "1280x800" });
+    }
+  });
+  const kept = tiles.filter((t) => t.file !== dropTile);
+  const png = (label) => Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(label)]);
+  for (const t of kept) {
+    writeFileSync(join(shotsDir, t.file), png(t.file));
+    t.sha256 = computeHtmlSha256(png(t.file));
+    shas[t.file] = t.sha256;
+  }
+  const sheets = ["light", "dark"].map((theme, n) => {
+    const file = `review/sheet-0${n + 1}.png`;
+    writeFileSync(join(shotsDir, file), png(file));
+    shas[file] = computeHtmlSha256(png(file));
+    const members = kept.filter((t) => t.theme === theme);
+    members.forEach((t, cell) => Object.assign(t, { sheet: file, cell }));
+    return { file, viewport: "1280x800", cols: 2, rows: 2, sha256: shas[file], tiles: members.map((t) => t.file) };
+  });
+  const manifestText = JSON.stringify({ schema_version: 1, viewport: "1280x800", phone_viewport: null, tiles: kept, sheets }, null, 2) + "\n";
+  writeFileSync(join(shotsDir, REVIEW_MANIFEST), manifestText);
+  const manifestSha256 = computeHtmlSha256(manifestText);
+  writeFileSync(
+    join(shotsDir, CHECK_STAMP_FILE),
+    JSON.stringify({ status: "passed", htmlSha256: computeHtmlSha256(html), contentSha256: computeContentSha256(html), shotSha256s: { ...shas }, manifestSha256 }),
+  );
+  return { shas, manifestSha256 };
+}
+
 describe("content hash: stripVoice and computeContentSha256", () => {
   it("replaces only the value of the top-level voice key, even when it holds a nested \"voice\"", () => {
     const html = makePage(seamCfg(), pinVoice(seamCfg()));
@@ -945,10 +987,10 @@ describe("verify by content hash (a review that records contentSha256)", () => {
     const shotsDir = join(dir, "shots");
     const reviewPath = join(dir, "review.json");
     const plain = makePage(seamCfg(), null);
-    const shas = writeFreshShots(shotsDir, -60_000, plain, { contentStamp: true });
-    writeFileSync(reviewPath, JSON.stringify(contentReview(plain, shas)), "utf8");
+    const { shas, manifestSha256 } = writeContentShots(shotsDir, plain, seamCfg());
+    writeFileSync(reviewPath, JSON.stringify(contentReview(plain, shas, { manifestSha256 })), "utf8");
     writeFileSync(htmlPath, makePage(seamCfg(), voiceFor(seamCfg())), "utf8");
-    return { dir, htmlPath, shotsDir, reviewPath, plain, shas };
+    return { dir, htmlPath, shotsDir, reviewPath, plain, shas, manifestSha256 };
   }
 
   it("passes a voiced copy of the reviewed page with the unvoiced stamp and PNGs older than the page", () => {
@@ -1002,7 +1044,7 @@ describe("verify by content hash (a review that records contentSha256)", () => {
   it("fails when a PNG changes after the stamp, even with the review's hash updated to match", () => {
     const c = voicedCase("content-chain");
     writeFileSync(join(c.shotsDir, "mid-focus.png"), Buffer.from("89504e470d0a1a0a-new"));
-    const review = JSON.parse(JSON.stringify(contentReview(c.plain, c.shas)));
+    const review = JSON.parse(JSON.stringify(contentReview(c.plain, c.shas, { manifestSha256: c.manifestSha256 })));
     review.shotSha256s["mid-focus.png"] = computeFileSha256(join(c.shotsDir, "mid-focus.png"));
     writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
     const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
@@ -1012,7 +1054,7 @@ describe("verify by content hash (a review that records contentSha256)", () => {
 
   it("refuses a shot name that leaves the shots folder", () => {
     const c = voicedCase("content-traversal");
-    const review = contentReview(c.plain, { ...c.shas, "../review.json": "0".repeat(64) });
+    const review = contentReview(c.plain, { ...c.shas, "../review.json": "0".repeat(64) }, { manifestSha256: c.manifestSha256 });
     writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
     const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
     assert.ok(res.errors.some((e) => /Refusing shot name "\.\.\/review\.json"/.test(e)));
@@ -1024,7 +1066,7 @@ describe("verify by content hash (a review that records contentSha256)", () => {
 
   it("keeps the raw-hash checks for a review without contentSha256 (a voiced page then fails)", () => {
     const c = voicedCase("content-legacy");
-    const review = contentReview(c.plain, c.shas);
+    const review = contentReview(c.plain, c.shas, { manifestSha256: c.manifestSha256 });
     delete review.contentSha256;
     writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
     const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
@@ -1039,12 +1081,121 @@ describe("verify by content hash (a review that records contentSha256)", () => {
     const htmlPath = join(dir, "page.html");
     const shotsDir = join(dir, "shots");
     const plain = makePage(seamCfg(), null);
-    writeFreshShots(shotsDir, 4000, plain, { contentStamp: true });
+    writeContentShots(shotsDir, plain, seamCfg());
     writeFileSync(htmlPath, makePage(seamCfg(), pinVoice(seamCfg())), "utf8");
     const brief = buildReviewBrief({ htmlPath, shotsDir });
     assert.equal(brief.contentSha256, computeContentSha256(plain));
     assert.equal(brief.schema.contentSha256, brief.contentSha256);
     assert.ok(!brief.warnings.some((w) => /Stale or non-passing check-studio stamp/.test(w)));
     assert.match(brief.text, /Content hash: [0-9a-f]{64}/);
+  });
+});
+
+describe("review shots in the brief and in verify (manifest)", () => {
+  function shotCase(name, cfg = seamCfg(), opts = {}) {
+    const dir = join(TMP_ROOT, name);
+    mkdirSync(dir, { recursive: true });
+    const htmlPath = join(dir, "page.html");
+    const shotsDir = join(dir, "shots");
+    const reviewPath = join(dir, "review.json");
+    const html = makePage(cfg, null);
+    writeFileSync(htmlPath, html, "utf8");
+    const { shas, manifestSha256 } = writeContentShots(shotsDir, html, cfg, opts);
+    writeFileSync(reviewPath, JSON.stringify(contentReview(html, shas, { manifestSha256 })), "utf8");
+    return { dir, htmlPath, shotsDir, reviewPath, html, shas, manifestSha256 };
+  }
+
+  it("passes a full set, and fails when one tile PNG changes", () => {
+    const c = shotCase("manifest-tamper");
+    assert.deepEqual(verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir }).errors, []);
+    writeFileSync(join(c.shotsDir, "review/step1-v1-light.png"), Buffer.from("89504e470d0a1a0a-changed"));
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => /Mismatched shotSha256s\["review\/step1-v1-light\.png"\]/.test(e)));
+    assert.ok(res.errors.some((e) => /manifest\.json does not match "review\/step1-v1-light\.png"/.test(e)));
+  });
+
+  it("fails a review whose shots miss a step of a variant, or that has no manifest", () => {
+    const c = shotCase("manifest-coverage", seamCfg(), { dropTile: "review/step1-v1-light.png" });
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.ok(res.errors.some((e) => /Coverage: the review shots miss 1 tile\(s\) the page needs: 1280x800\|light\|quiet\|1/.test(e)), res.errors.join("\n"));
+    rmSync(join(c.shotsDir, REVIEW_MANIFEST));
+    const none = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.ok(none.errors.some((e) => /No review\/manifest\.json/.test(e)));
+  });
+
+  it("fails when the review or the stamp does not bind the manifest", () => {
+    const c = shotCase("manifest-binding");
+    const review = JSON.parse(readFileSync(c.reviewPath, "utf8"));
+    review.manifestSha256 = "0".repeat(64);
+    writeFileSync(c.reviewPath, JSON.stringify(review));
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.ok(res.errors.some((e) => /Mismatched manifestSha256/.test(e)));
+  });
+
+  it("refuses a manifest that names a file outside review/", () => {
+    const c = shotCase("manifest-outside");
+    const m = JSON.parse(readFileSync(join(c.shotsDir, REVIEW_MANIFEST), "utf8"));
+    m.tiles[0].file = "../../etc/passwd";
+    writeFileSync(join(c.shotsDir, REVIEW_MANIFEST), JSON.stringify(m));
+    assert.throws(() => readReviewManifest(c.shotsDir), /names a file outside review\//);
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.ok(res.errors.some((e) => /Unusable review shots/.test(e)));
+  });
+
+  it("gives Verifier 1 the light sheets, the model table and the facts pack, and Verifier 2 every sheet then the tiles", () => {
+    const c = shotCase("manifest-brief");
+    const facts = join(c.dir, "facts-pack.md");
+    writeFileSync(facts, "# Facts\n");
+    writeFileSync(join(c.shotsDir, "review/model-table.json"), "{}\n");
+    const b = buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir, facts, round: 1 });
+    assert.deepEqual(b.warnings, []);
+    assert.equal(b.manifestSha256, c.manifestSha256);
+    assert.equal(b.schema.manifestSha256, c.manifestSha256);
+    assert.equal(Object.keys(b.shotSha256s).length, 4 + 10 + 2);
+    assert.match(b.verifier1Prompt, /Contact sheets of every step in every variant \(light theme/);
+    assert.ok(b.verifier1Prompt.includes(join(c.shotsDir, "review/sheet-01.png")));
+    assert.ok(!b.verifier1Prompt.includes(join(c.shotsDir, "review/sheet-02.png")), "dark sheet is not a light sheet");
+    assert.ok(b.verifier1Prompt.includes(`Model table: ${join(c.shotsDir, "review/model-table.json")}. The gate computed it`));
+    assert.ok(b.verifier1Prompt.includes(`Facts pack: ${facts}.`));
+    assert.match(b.verifier1Prompt, /You may read beyond it\./);
+    assert.match(b.verifier1Prompt, /treat that header as an unverified claim\. A claim backed only by a document line is unverified until the code/);
+    assert.match(b.verifier1Prompt, /Probe the model yourself only to test a specific suspicion/);
+    const v2 = b.verifier2Prompt;
+    assert.ok(v2.indexOf("review/sheet-02.png") < v2.indexOf("Open a full-size tile only to inspect a suspected defect"));
+    assert.ok(v2.indexOf("Open a full-size tile") < v2.indexOf("review/step0-v0-light.png"));
+    assert.ok(!v2.includes("mid-focus.png") && !v2.includes("step0-dark.png"));
+    assert.match(v2, /In dark mode \(the dark-theme tiles\)/);
+    const cli = execFileSync("node", [STUDIO_REVIEW, "brief", c.htmlPath, "--shots", c.shotsDir, "--facts", facts, "--model-table", join(c.shotsDir, "review/model-table.json")], { encoding: "utf8" });
+    assert.match(cli, /Review shots: 10 tiles in 2 sheets/);
+    assert.match(cli, /Facts pack: /);
+  });
+
+  it("judges shot freshness by the recorded hashes, not file times, when a manifest exists", () => {
+    const c = shotCase("manifest-fresh");
+    const old = new Date(Date.now() - 3_600_000);
+    utimesSync(join(c.shotsDir, "review/sheet-01.png"), old, old);
+    assert.ok(!buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir }).warnings.some((w) => /Stale/.test(w)));
+    writeFileSync(join(c.shotsDir, "review/sheet-01.png"), Buffer.from("changed"));
+    const warned = buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir }).warnings;
+    assert.ok(warned.some((w) => /sheet-01\.png is not the file the check-studio run recorded/.test(w)), warned.join("\n"));
+  });
+
+  it("lists one default variant for a page without variants", () => {
+    const cfg = { ...seamCfg(), variants: [] };
+    assert.deepEqual([...expectedReviewTiles(cfg)], [
+      "1280x800|light|default|0", "1280x800|light|default|1", "1280x800|light|default|2",
+      "1280x800|dark|default|0", "1280x800|dark|default|2",
+    ]);
+    const c = shotCase("manifest-novariant", cfg);
+    const b = buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir });
+    assert.deepEqual(b.warnings, []);
+    assert.match(b.verifier2Prompt, /\(step 0 · default · light\)/);
+    assert.deepEqual(verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir }).errors, []);
+  });
+
+  it("adds phone tiles to the coverage only for a phone-view page", () => {
+    const phone = [...expectedReviewTiles({ ...seamCfg(), phoneView: true })].filter((k) => k.startsWith("393x852"));
+    assert.equal(phone.length, 6);
   });
 });

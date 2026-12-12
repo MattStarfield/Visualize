@@ -146,6 +146,22 @@ node scripts/studio-review.mjs brief dist/<slug>.html --shots <dir>/shots --mode
 
 This prints the exact `htmlSha256`, `modelSha256`, and `shotSha256s` along with two ready-to-send prompts for the independent verifiers.
 
+With review shots (`check-studio.mjs --shots --review-shots`), the brief covers every tile and sheet
+(`shotSha256s` holds them all, and `manifestSha256` binds `review/manifest.json`), judges their
+freshness by the hashes the gate recorded, and changes the prompts:
+
+- Verifier 1 gets the light-theme contact sheets; the model table (`--model-table`, by default
+  `<shots>/review/model-table.json` from `check-studio.mjs --model`), with the note that the gate
+  computed it and the model needs probing only to test a specific suspicion; and, with
+  `--facts <facts-pack.md>`, a facts pack: the sources the model header cites, quoted. Verifier 1 is
+  told to treat the model's header as an unverified claim (a document line alone does not verify a
+  claim) and that it may read beyond the facts pack.
+- Verifier 2 gets every sheet first, then the full-size tiles, to open only to inspect a suspected
+  defect.
+
+The schema also has `dispatch` (how the verifiers were started) and a `model` per section (the model
+each verifier ran on), so the record shows who reviewed.
+
 ### 4.2 Dispatch Both Fresh Verifiers in Parallel (Cross-Harness)
 
 Spawn **two disjoint read-only agents with zero prior build context** at the same time — **preferring a separate model family or stronger `pro` reasoning tier** to avoid correlated single-model blind spots:
@@ -228,8 +244,12 @@ records `contentSha256` is verified by it:
   (`normalizeDisplayText`), with one clip per step in the list each variant plays, because a voiced
   page shows the clip text as the caption; a `null` clip is accepted only on a step with nothing to
   speak;
-- `--shots` is required, the stamp must record the same content hash, and for every shot the stamp's
-  hash, the review's hash and the live file's hash must be equal. File times are not used: any
+- `--shots` is required, with review shots: `review/manifest.json` must match the review's and the
+  stamp's `manifestSha256`, and its tiles must be exactly every step of every variant in light theme,
+  step 0 and the last step of every variant in dark theme, and (with `phoneView`) every step of every
+  variant on the phone;
+- the stamp must record the same content hash, and for every shot (the four frames, every tile and
+  every sheet) the stamp's hash, the review's hash and the live file's hash must be equal. File times are not used: any
   rebuild, the voice step included, makes the page newer than its screenshots.
 
 So `verify` passes again after Stage 5, against the voiced page and the reviewed shots. Never give the

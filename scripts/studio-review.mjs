@@ -2,6 +2,8 @@
 // Mandatory Fresh-Context Final Verifier Gate for Visualize Studio.
 //
 //   node scripts/studio-review.mjs brief <page.html> --shots <shotsDir> [--model <model.mjs>] [--out <review.json>] [--round <1|2>]
+//                                        [--facts <facts-pack.md>] [--model-table <model-table.json>]
+//                                        [--facts <facts-pack.md>] [--model-table <model-table.json>]
 //   node scripts/studio-review.mjs verify <page.html> --review <review.json> [--shots <shotsDir>] [--model <model.mjs>]
 //
 // `brief` emits two ready-to-send fresh-context verifier prompts (Concept & Physics Auditor +
@@ -30,6 +32,12 @@ export const EXPECTED_SHOTS = Object.freeze([
   "final-step.png",
 ]);
 
+// Written by check-studio.mjs --review-shots: every step of every variant, as tiles and contact sheets.
+export const REVIEW_MANIFEST = "review/manifest.json";
+export const MODEL_TABLE = "review/model-table.json";
+const REVIEW_VIEWPORT = "1280x800";
+const REVIEW_PHONE_VIEWPORT = "393x852";
+
 /**
  * Compute lowercase hex SHA-256 hash of content (string or Buffer).
  * @param {string | Buffer} data
@@ -44,13 +52,86 @@ export function computeFileSha256(filePath) {
   return computeHtmlSha256(readFileSync(resolve(filePath)));
 }
 
-function inspectShots(shotsDir, htmlMtimeMs) {
+/**
+ * The review-shot manifest in a shots folder, as { manifest, sha256 }, or null when there is none.
+ * Throws when it is there but not a schema 1 manifest, or names a file outside review/ (its names
+ * come from a file a sandboxed build can write, so they are checked before they reach a path).
+ */
+export function readReviewManifest(absShots) {
+  const p = join(absShots, REVIEW_MANIFEST);
+  if (!existsSync(p)) return null;
+  const buf = readFileSync(p);
+  let manifest;
+  try {
+    manifest = JSON.parse(buf.toString("utf8"));
+  } catch (err) {
+    throw new Error(`${REVIEW_MANIFEST} is not valid JSON: ${err?.message ?? err}`);
+  }
+  if (!manifest || manifest.schema_version !== 1 || !Array.isArray(manifest.tiles) || !Array.isArray(manifest.sheets)) {
+    throw new Error(`${REVIEW_MANIFEST} is not a schema 1 review manifest`);
+  }
+  for (const entry of [...manifest.tiles, ...manifest.sheets]) {
+    const file = entry?.file;
+    if (typeof file !== "string" || !file.startsWith("review/") || !shotPath(absShots, file)) {
+      throw new Error(`${REVIEW_MANIFEST} names a file outside review/: ${JSON.stringify(file)}`);
+    }
+  }
+  return { manifest, sha256: computeHtmlSha256(buf) };
+}
+
+/**
+ * The review tiles a page needs, as "viewport|theme|variant|step" keys: every step of every variant
+ * in light theme, step 0 and the last step of every variant in dark theme, and with phoneView every
+ * step of every variant on the phone. A page without variants has one variant named "default".
+ */
+export function expectedReviewTiles(config) {
+  const steps = Array.isArray(config?.steps) ? config.steps.length : 0;
+  const names = Array.isArray(config?.variants) && config.variants.length
+    ? config.variants.map((v) => String(v?.name ?? ""))
+    : ["default"];
+  const keys = new Set();
+  const last = Math.max(0, steps - 1);
+  for (const v of names) {
+    for (let k = 0; k < steps; k++) keys.add(`${REVIEW_VIEWPORT}|light|${v}|${k}`);
+    for (const k of last > 0 ? [0, last] : steps ? [0] : []) keys.add(`${REVIEW_VIEWPORT}|dark|${v}|${k}`);
+    if (config?.phoneView === true) for (let k = 0; k < steps; k++) keys.add(`${REVIEW_PHONE_VIEWPORT}|light|${v}|${k}`);
+  }
+  return keys;
+}
+
+const tileKey = (t) => `${t?.viewport}|${t?.theme}|${t?.variant}|${t?.step}`;
+
+/** Missing and extra review tiles of a manifest against the page's steps and variants, as messages. */
+export function reviewCoverageErrors(manifest, config) {
+  const want = expectedReviewTiles(config);
+  const have = new Set(manifest.tiles.map(tileKey));
+  const out = [];
+  const missing = [...want].filter((k) => !have.has(k));
+  const extra = [...have].filter((k) => !want.has(k));
+  if (missing.length) out.push(`the review shots miss ${missing.length} tile(s) the page needs: ${missing.slice(0, 8).join(", ")}`);
+  if (extra.length) out.push(`the review shots hold ${extra.length} tile(s) the page does not have: ${extra.slice(0, 8).join(", ")}`);
+  return out;
+}
+
+// The shots a review covers: today's four frames, plus every tile and sheet when a manifest exists.
+// With a manifest, freshness is judged by hashes (the stamp's for the frames, the manifest's for the
+// tiles and sheets) instead of file times, which every rebuild changes.
+function inspectShots(shotsDir, htmlMtimeMs, { manifest = null, stamp = null } = {}) {
   const results = [];
   const warnings = [];
   const shotSha256s = {};
   const absDir = shotsDir ? resolve(shotsDir) : null;
+  const names = manifest
+    ? [...EXPECTED_SHOTS, ...manifest.tiles.map((t) => t.file), ...manifest.sheets.map((t) => t.file)]
+    : [...EXPECTED_SHOTS];
+  const recorded = manifest
+    ? {
+        ...(stamp?.shotSha256s && typeof stamp.shotSha256s === "object" ? stamp.shotSha256s : {}),
+        ...Object.fromEntries([...manifest.tiles, ...manifest.sheets].map((t) => [t.file, t.sha256])),
+      }
+    : null;
 
-  for (const name of EXPECTED_SHOTS) {
+  for (const name of names) {
     if (!absDir) {
       results.push({ name, path: null, exists: false, fresh: false, sha256: null, status: "missing" });
       warnings.push(`Missing screenshot "${name}" (no --shots directory provided).`);
@@ -63,14 +144,16 @@ function inspectShots(shotsDir, htmlMtimeMs) {
       continue;
     }
     const st = statSync(fullPath);
-    const fresh = st.mtimeMs >= htmlMtimeMs;
     const sha256 = computeHtmlSha256(readFileSync(fullPath));
+    const fresh = recorded ? recorded[name] === sha256 : st.mtimeMs >= htmlMtimeMs;
     const status = fresh ? "fresh" : "stale";
     shotSha256s[name] = sha256;
     results.push({ name, path: fullPath, exists: true, fresh, mtimeMs: st.mtimeMs, sha256, status });
     if (!fresh) {
       warnings.push(
-        `Stale screenshot: ${fullPath} is older than HTML. Re-run check-studio.mjs --shots before dispatching verifiers.`,
+        recorded
+          ? `Stale screenshot: ${fullPath} is not the file the check-studio run recorded. Re-run check-studio.mjs --shots --review-shots before dispatching verifiers.`
+          : `Stale screenshot: ${fullPath} is older than HTML. Re-run check-studio.mjs --shots before dispatching verifiers.`,
       );
     }
   }
@@ -105,7 +188,12 @@ function summarizeSteps(config) {
 /**
  * Build a structured 2-Verifier Dispatch Packet for independent fresh-context subagents.
  *
- * @param {{ htmlPath: string, shotsDir?: string | null, modelPath?: string | null, outPath?: string | null, round?: number }} opts
+ * With a review-shot manifest in the shots folder (check-studio.mjs --review-shots), Verifier 1 gets
+ * the light-theme contact sheets and Verifier 2 every sheet, then the full-size tiles; `facts` (a
+ * facts pack: the sources the model header cites, quoted) and `modelTable` (default
+ * <shots>/review/model-table.json, written by check-studio.mjs --model) go to Verifier 1.
+ *
+ * @param {{ htmlPath: string, shotsDir?: string | null, modelPath?: string | null, outPath?: string | null, round?: number, facts?: string | null, modelTable?: string | null }} opts
  */
 export function buildReviewBrief({
   htmlPath,
@@ -113,6 +201,8 @@ export function buildReviewBrief({
   modelPath = null,
   outPath = null,
   round = 1,
+  facts = null,
+  modelTable = null,
 }) {
   if (!htmlPath) {
     throw new Error("htmlPath is required to build a Studio review brief.");
@@ -136,7 +226,35 @@ export function buildReviewBrief({
   const absOutPath = outPath ? resolve(outPath) : null;
   const reviewRound = Number.isInteger(Number(round)) && Number(round) >= 1 ? Number(round) : 1;
 
-  const { shots, shotSha256s, warnings } = inspectShots(absShotsDir, htmlStat.mtimeMs);
+  let stamp = null;
+  let manifestInfo = null;
+  let manifestError = null;
+  if (absShotsDir) {
+    try {
+      stamp = JSON.parse(readFileSync(join(absShotsDir, CHECK_STAMP_FILE), "utf8"));
+    } catch {
+      stamp = null;
+    }
+    try {
+      manifestInfo = readReviewManifest(absShotsDir);
+    } catch (err) {
+      manifestError = err?.message ?? String(err);
+    }
+  }
+  const manifest = manifestInfo?.manifest ?? null;
+  const { shots, shotSha256s, warnings } = inspectShots(absShotsDir, htmlStat.mtimeMs, { manifest, stamp });
+  if (manifestError) warnings.push(`Unusable review shots: ${manifestError}. Re-run check-studio.mjs --shots --review-shots.`);
+  if (manifestInfo) {
+    if (stamp?.manifestSha256 !== manifestInfo.sha256) {
+      warnings.push(`The check-studio stamp does not record this ${REVIEW_MANIFEST}. Re-run check-studio.mjs --shots --review-shots.`);
+    }
+    for (const e of reviewCoverageErrors(manifest, config)) warnings.push(`Review shots: ${e}. Re-run check-studio.mjs --shots --review-shots.`);
+  }
+  const absFacts = facts ? resolve(facts) : null;
+  if (absFacts && !existsSync(absFacts)) warnings.push(`Specified --facts file not found: ${absFacts}`);
+  const defaultTable = absShotsDir ? join(absShotsDir, MODEL_TABLE) : null;
+  const absModelTable = modelTable ? resolve(modelTable) : defaultTable && existsSync(defaultTable) ? defaultTable : null;
+  if (modelTable && !existsSync(absModelTable)) warnings.push(`Specified --model-table file not found: ${absModelTable}`);
   let modelSha256 = null;
   if (absModelPath) {
     if (!existsSync(absModelPath)) {
@@ -182,16 +300,20 @@ export function buildReviewBrief({
     htmlSha256,
     contentSha256,
     modelSha256,
+    manifestSha256: manifestInfo?.sha256 ?? null,
     shotSha256s,
     sceneId,
+    dispatch: "<how the two verifiers were started>",
     conceptual: {
       status: "<pass|fail>",
+      model: "<the model Verifier 1 ran on>",
       summary: "<1-2 sentence independent verdict from Verifier 1>",
       blockers: [],
       nits: [],
     },
     visual: {
       status: "<pass|fail>",
+      model: "<the model Verifier 2 ran on>",
       summary: "<1-2 sentence independent verdict from Verifier 2>",
       blockers: [],
       nits: [],
@@ -223,9 +345,31 @@ export function buildReviewBrief({
     .filter(Boolean)
     .join(" ");
 
-  const v1VisualShots = shots
-    .filter((s) => s.path && (s.name === "step0-light.png" || s.name === "mid-focus.png"))
-    .map((s) => `  - Visual fidelity screenshot (${s.name}): ${s.path}`);
+  const tilesByFile = new Map((manifest?.tiles ?? []).map((t) => [t.file, t]));
+  const sheetPath = (sheet) => (absShotsDir ? join(absShotsDir, sheet.file) : sheet.file);
+  const lightSheets = (manifest?.sheets ?? []).filter(
+    (sh) => sh.viewport === REVIEW_VIEWPORT && sh.tiles.every((f) => tilesByFile.get(f)?.theme === "light"),
+  );
+  const v1VisualShots = manifest
+    ? [
+        `  - Contact sheets of every step in every variant (light theme; each tile captioned "step · variant · theme"):`,
+        ...lightSheets.map((sh) => `      ${sheetPath(sh)}`),
+      ]
+    : shots
+        .filter((s) => s.path && (s.name === "step0-light.png" || s.name === "mid-focus.png"))
+        .map((s) => `  - Visual fidelity screenshot (${s.name}): ${s.path}`);
+  const v1References = [
+    ...(absModelTable
+      ? [
+          `  - Model table: ${absModelTable}. The gate computed it, not the builder: simModel's inputs and outputs at every step in every variant, and the control values each challenge's check accepts. Probe the model yourself only to test a specific suspicion.`,
+        ]
+      : []),
+    ...(absFacts
+      ? [
+          `  - Facts pack: ${absFacts}. Every source the model header cites, quoted with its file, lines and commit. You may read beyond it.`,
+        ]
+      : []),
+  ];
 
   const verifier1Prompt = [
     `You are VERIFIER 1 — End-to-End Concept & Physics Auditor (read-only, zero shared memory with the author).`,
@@ -234,6 +378,7 @@ export function buildReviewBrief({
     "ADVERSARIAL FACTS-FIRST PROTOCOL (anti-sycophancy / kill prettiness bias):",
     "  STEP A (BEFORE grading): From real-world engineering/scientific knowledge, state 3–5 non-negotiable real-world facts for this topic (exact physical component placement & asymmetry, load/flow/control paths, governing laws, and canonical operating numbers). Put them in `verifiedFacts[]`.",
     "  STEP B (FALSIFY): Assume the build has subtle errors or a stylized/invented layout until proven otherwise. Actively attempt to FALSIFY `model.mjs`, `STUDIO_CONFIG`, narration, and the rendered PNGs against your Step A facts.",
+    "  The model's header comment is the builder's own account of its sources: treat that header as an unverified claim. A claim backed only by a document line is unverified until the code (or other primary source) agrees.",
     "",
     "Inputs to inspect:",
     absModelPath
@@ -241,6 +386,7 @@ export function buildReviewBrief({
       : `  - Embedded simModel inside: ${absHtml}`,
     `  - Live HTML SHA-256: ${htmlSha256}`,
     ...v1VisualShots,
+    ...v1References,
     `  - STUDIO_CONFIG summary:`,
     `    Variants:  ${variantsSummary || "none"}`,
     `    Controls:  ${controlsSummary || "none"}`,
@@ -267,18 +413,32 @@ export function buildReviewBrief({
     "ADVERSARIAL VISUAL PROTOCOL (anti-halo bias):",
     "  Do NOT give a free pass because the color palette or lighting looks clean. Actively hunt for misproportioned hardware, floating or clipped assemblies, ambiguous mechanical connections, label/leader overlaps, or low-contrast elements.",
     "",
-    "Screenshots to inspect:",
-    ...shots.map((s) => `  - ${s.path ?? s.name}`),
+    ...(manifest
+      ? [
+          "Contact sheets to inspect (every step of every variant; each tile captioned \"step · variant · theme\"):",
+          ...manifest.sheets.map((sh) => `  - ${sheetPath(sh)}`),
+          "",
+          "Open a full-size tile only to inspect a suspected defect:",
+          ...manifest.tiles.map(
+            (t) =>
+              `  - ${absShotsDir ? join(absShotsDir, t.file) : t.file} (step ${t.step} · ${t.variant} · ${t.viewport === REVIEW_VIEWPORT ? t.theme : "phone"})`,
+          ),
+        ]
+      : ["Screenshots to inspect:", ...shots.map((s) => `  - ${s.path ?? s.name}`)]),
     "",
     "Studio Design Token Guidance (do NOT flag intentional tokens as defects):",
     "  - Engine A (3D Physical CAD): matte-clay cutaway solids with thin architectural contour edges, warm studio light paper / obsidian dark backdrop.",
-    "  - Engine C (2D Tactile Conceptual): Braun/Rams hardware instrument aesthetic. In dark mode (`step0-dark.png`), light-faithful matte-ivory ceramic tiles on `#111317` dark obsidian is an INTENTIONAL high-contrast design token from studio-engines.md — do NOT flag matte-ivory tiles on dark obsidian as a dark-mode defect.",
+    "  - Engine C (2D Tactile Conceptual): Braun/Rams hardware instrument aesthetic. In dark mode (" +
+      (manifest ? "the dark-theme tiles" : "`step0-dark.png`") +
+      "), light-faithful matte-ivory ceramic tiles on `#111317` dark obsidian is an INTENTIONAL high-contrast design token from studio-engines.md — do NOT flag matte-ivory tiles on dark obsidian as a dark-mode defect.",
     "",
     "Checklist:",
     "  1. Correct studio medium: 3D matte-clay CAD cutaway for physical objects (Engine A); Braun/Rams tactile instrument for conceptual topics (Engine C).",
     "  2. Recognizable, physically plausible silhouette & proportions: zero floating/disconnected parts, zero implausible or broken CAD joints, and zero clipping behind the subtitle, bottom dock, or floating challenge card.",
     "  3. Zero overlapping labels, leader lines, threads, or callouts (hard max 2 callouts per step).",
-    "  4. Clean figure-ground contrast and crisp legibility in BOTH light (step0-light.png) and dark (step0-dark.png) modes.",
+    manifest
+      ? "  4. Clean figure-ground contrast and crisp legibility in BOTH the light and the dark tiles."
+      : "  4. Clean figure-ground contrast and crisp legibility in BOTH light (step0-light.png) and dark (step0-dark.png) modes.",
     "",
     "Return JSON ONLY for the `visual` section:",
     '  { "status": "pass" | "fail", "summary": "...", "blockers": [...], "nits": [...] }',
@@ -297,6 +457,7 @@ export function buildReviewBrief({
     `Model:        ${absModelPath ?? "(embedded simModel inside HTML)"}`,
     `Model SHA256: ${modelSha256 ?? "null"}`,
     `Shots Dir:    ${absShotsDir ?? "(not provided)"}`,
+    `Review shots: ${manifestInfo ? `${manifest.tiles.length} tiles in ${manifest.sheets.length} sheets (${REVIEW_MANIFEST} sha256: ${manifestInfo.sha256})` : "(none: run check-studio.mjs --review-shots)"}`,
     `Review Out:   ${outDisplay}`,
     "",
     "Screenshots Status:",
@@ -337,6 +498,9 @@ export function buildReviewBrief({
     htmlPath: absHtml,
     htmlSha256,
     contentSha256,
+    manifestSha256: manifestInfo?.sha256 ?? null,
+    factsPath: absFacts,
+    modelTablePath: absModelTable,
     modelPath: absModelPath,
     modelSha256,
     shotSha256s,
@@ -451,7 +615,7 @@ export function shotPath(absShots, name) {
 // rebuild, the voice step included, makes the page newer than every PNG): the check-studio stamp's
 // content hash equals the review's, and for every shot the stamp's hash, the review's hash and the
 // live file's hash are the same.
-function verifyShotChain(review, shotsDir, errors) {
+function verifyShotChain(review, shotsDir, errors, config) {
   if (!shotsDir) {
     errors.push(`verify needs --shots for a review that records contentSha256: the shots and the check-studio stamp bind it.`);
     return;
@@ -495,7 +659,35 @@ function verifyShotChain(review, shotsDir, errors) {
   if (!recorded) {
     errors.push(`Missing or invalid "shotSha256s" map in review JSON. Re-run studio-review.mjs brief with --shots.`);
   }
-  const names = new Set([...EXPECTED_SHOTS, ...Object.keys(recorded || {})]);
+  // Coverage: the review shots must be every step of every variant (check-studio.mjs --review-shots),
+  // bound by the manifest's hash in the review and in the stamp.
+  let manifestInfo = null;
+  try {
+    manifestInfo = readReviewManifest(absShots);
+  } catch (err) {
+    errors.push(`Unusable review shots: ${err?.message ?? err}`);
+  }
+  const manifestFiles = [];
+  if (!manifestInfo) {
+    errors.push(`No ${REVIEW_MANIFEST} in ${absShots}: a review that records contentSha256 covers every step of every variant. Run check-studio.mjs --shots --review-shots.`);
+  } else {
+    if (review.manifestSha256 !== manifestInfo.sha256) {
+      errors.push(`Mismatched manifestSha256: review has ${JSON.stringify(review.manifestSha256)}, live ${REVIEW_MANIFEST} is ${manifestInfo.sha256}.`);
+    }
+    if (stamp && stamp.manifestSha256 !== manifestInfo.sha256) {
+      errors.push(`The check-studio stamp does not bind ${REVIEW_MANIFEST}: stamp has ${JSON.stringify(stamp.manifestSha256)}, live is ${manifestInfo.sha256}.`);
+    }
+    for (const e of reviewCoverageErrors(manifestInfo.manifest, config)) errors.push(`Coverage: ${e}.`);
+    for (const t of [...manifestInfo.manifest.tiles, ...manifestInfo.manifest.sheets]) {
+      manifestFiles.push(t.file);
+      const full = shotPath(absShots, t.file);
+      if (full && existsSync(full) && computeFileSha256(full) !== t.sha256) {
+        errors.push(`${REVIEW_MANIFEST} does not match "${t.file}": the file changed after the manifest was written.`);
+      }
+    }
+  }
+
+  const names = new Set([...EXPECTED_SHOTS, ...manifestFiles, ...Object.keys(recorded || {})]);
   for (const name of names) {
     const full = shotPath(absShots, name);
     if (!full) {
@@ -665,7 +857,13 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
   }
 
   if (byContent) {
-    verifyShotChain(review, shotsDir, errors);
+    let pageConfig = null;
+    try {
+      pageConfig = extractStudioConfigFromHtml(htmlBuf.toString("utf8"));
+    } catch {
+      pageConfig = null;
+    }
+    verifyShotChain(review, shotsDir, errors, pageConfig);
   } else if (shotsDir) {
     const absShots = resolve(shotsDir);
     const stampPath = join(absShots, CHECK_STAMP_FILE);
@@ -707,7 +905,11 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
 
     const shotNames = new Set([...EXPECTED_SHOTS, ...Object.keys(recordedShots || {})]);
     for (const name of shotNames) {
-      const fullPath = join(absShots, name);
+      const fullPath = shotPath(absShots, name);
+      if (!fullPath) {
+        errors.push(`Refusing shot name ${JSON.stringify(name)}: not a plain relative path inside ${absShots}.`);
+        continue;
+      }
       if (!existsSync(fullPath)) {
         errors.push(`Missing screenshot during verify: ${fullPath}`);
         continue;
@@ -764,6 +966,8 @@ function parseCliArgs(argv) {
   let outPath = null;
   let reviewPath = null;
   let round = 1;
+  let facts = null;
+  let modelTable = null;
 
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
@@ -772,18 +976,20 @@ function parseCliArgs(argv) {
     else if (arg === "--out") outPath = rest[++i] ?? null;
     else if (arg === "--review") reviewPath = rest[++i] ?? null;
     else if (arg === "--round") round = Number(rest[++i] ?? 1);
+    else if (arg === "--facts") facts = rest[++i] ?? null;
+    else if (arg === "--model-table") modelTable = rest[++i] ?? null;
     else if (arg === "-h" || arg === "--help") return { cmd: "help" };
     else if (!arg.startsWith("--") && !htmlPath) htmlPath = arg;
   }
 
-  return { cmd, htmlPath, shotsDir, modelPath, outPath, reviewPath, round };
+  return { cmd, htmlPath, shotsDir, modelPath, outPath, reviewPath, round, facts, modelTable };
 }
 
 function printUsage(stream = process.stdout) {
   stream.write(
     [
       "Usage:",
-      "  node scripts/studio-review.mjs brief <page.html> --shots <shotsDir> [--model <model.mjs>] [--out <review.json>] [--round <1|2>]",
+      "  node scripts/studio-review.mjs brief <page.html> --shots <shotsDir> [--model <model.mjs>] [--out <review.json>] [--round <1|2>] [--facts <facts-pack.md>] [--model-table <model-table.json>]",
       "  node scripts/studio-review.mjs verify <page.html> --review <review.json> [--shots <shotsDir>] [--model <model.mjs>]",
       "",
     ].join("\n"),
@@ -809,6 +1015,8 @@ function main() {
       modelPath: args.modelPath,
       outPath: args.outPath,
       round: args.round,
+      facts: args.facts,
+      modelTable: args.modelTable,
     });
     console.log(brief.text);
     process.exit(0);
