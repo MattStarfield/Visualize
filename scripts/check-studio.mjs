@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 // Automated Headless Chrome Visual QA & Strict Content Correctness Gate for Studio pages.
 //
-//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]
+//   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--model <model.mjs>]
+//
+// --model <model.mjs> checks the narration against the model (scripts/lib/narration-audit.mjs): every
+// number in a step's narration and callouts must be a model value at that step in every variant, a
+// model constant or a number in the model's header; a challenge whose prompt pins a control ("keep
+// Issues at 8") must accept only that value; every challenge must be solvable in every variant; and
+// the page must embed this model. With --shots it writes <shots>/review/model-table.json.
 //
 // Exits 0 with "studio: passed" when every invariant holds, or exits 1 listing every failure.
 
@@ -11,6 +17,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
+import { auditChallenges, auditNumbers, headerNumbers, modelConstants, modelTable } from "./lib/narration-audit.mjs";
+import { safeScript, stripExports } from "../src/studio/director.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
@@ -339,6 +347,7 @@ export function parseArgs(argv) {
   let shotsDir = null;
   let fast = false;
   let allSteps = false;
+  let modelPath = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--shots") {
@@ -347,16 +356,21 @@ export function parseArgs(argv) {
       fast = true;
     } else if (arg === "--all-steps") {
       allSteps = true;
+    } else if (arg === "--model") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error("--model needs a path to model.mjs");
+      modelPath = value;
+      i++;
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
+        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--model <model.mjs>]",
       );
       process.exit(0);
     } else if (!arg.startsWith("--") && !file) {
       file = arg;
     }
   }
-  return { file, shotsDir, fast, allSteps };
+  return { file, shotsDir, fast, allSteps, modelPath };
 }
 
 async function launchStudioChrome() {
@@ -1005,8 +1019,45 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
   return { failures, savedShots, stepCount, variantNames };
 }
 
+// Imports the model (the lesson's own code, run where the gate runs the lesson) and checks the
+// page's narration and challenges against it. Returns { failures, lines, table }.
+async function auditAgainstModel(html, config, absModel) {
+  const failures = [];
+  const lines = [];
+  if (!existsSync(absModel)) {
+    return { failures: [`numbers: --model file not found: ${absModel}`], lines: ["numbers: not run (no model file)"], table: null };
+  }
+  const src = readFileSync(absModel, "utf8");
+  if (!html.includes(safeScript(stripExports(src)))) {
+    failures.push(`numbers: the page does not contain this model (${absModel}); rebuild the page from it`);
+  }
+  let mod;
+  try {
+    mod = await import(`${pathToFileURL(absModel).href}?t=${Date.now()}`);
+  } catch (err) {
+    return { failures: [...failures, `numbers: cannot import the model: ${err?.message ?? err}`], lines: ["numbers: not run"], table: null };
+  }
+  if (typeof mod.simModel !== "function") {
+    return { failures: [...failures, "numbers: the model exports no simModel function"], lines: ["numbers: not run"], table: null };
+  }
+  const numbers = auditNumbers({
+    config,
+    simModel: mod.simModel,
+    constants: modelConstants(mod),
+    headerNums: headerNumbers(src),
+  });
+  const variants = Array.isArray(config?.variants) && config.variants.length ? config.variants.length : 1;
+  lines.push(`numbers: ${numbers.checked} checked in ${variants} variant${variants === 1 ? "" : "s"}, ${numbers.failures.length} failed`);
+  failures.push(...numbers.failures.map((f) => `numbers: ${f}`));
+  const challenges = auditChallenges({ config, simModel: mod.simModel });
+  const pinCount = challenges.tables.reduce((n, t) => n + t.pins.length, 0);
+  lines.push(`challenges: ${challenges.tables.length} checked (${pinCount} pinned control${pinCount === 1 ? "" : "s"}), ${challenges.failures.length} failed`);
+  failures.push(...challenges.failures.map((f) => `challenge: ${f}`));
+  return { failures, lines, table: modelTable({ config, simModel: mod.simModel, challengeTables: challenges.tables }) };
+}
+
 async function main() {
-  const { file, shotsDir, fast, allSteps } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, modelPath } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
       "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps]",
@@ -1023,6 +1074,18 @@ async function main() {
   const html = readFileSync(absFile, "utf8");
   const parsedConfig = parseStudioConfigFromHtml(html);
 
+  // The narration-vs-model checks need no browser, so they run in --fast too.
+  const modelFailures = [];
+  let table = null;
+  if (modelPath) {
+    const audit = await auditAgainstModel(html, parsedConfig, resolve(modelPath));
+    for (const line of audit.lines) console.log(`studio: ${line}`);
+    modelFailures.push(...audit.failures);
+    table = audit.table;
+  } else {
+    console.log("studio: numbers: skipped (no --model)");
+  }
+
   const url = pathToFileURL(absFile).href;
   const viewports = fast
     ? [{ label: "1440x900", width: 1440, height: 900 }]
@@ -1032,7 +1095,7 @@ async function main() {
       ];
 
   const browser = await launchStudioChrome();
-  const allFailures = [];
+  const allFailures = [...modelFailures];
   let savedShots = [];
   let stepsSummary = 0;
   let variantsSummary = 0;
@@ -1069,6 +1132,11 @@ async function main() {
 
   const absShotsDir = shotsDir ? resolve(shotsDir) : null;
   const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
+
+  if (table && absShotsDir) {
+    mkdirSync(join(absShotsDir, "review"), { recursive: true });
+    writeFileSync(join(absShotsDir, "review", "model-table.json"), JSON.stringify(table, null, 2) + "\n");
+  }
 
   if (allFailures.length) {
     if (stampPath) {

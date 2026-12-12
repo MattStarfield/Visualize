@@ -262,6 +262,14 @@ const STUDIO_CONFIG = {"title":"Demo; Test","steps":[{"step":0,"narration":"A; B
       shotsDir: "/tmp/shots",
       fast: true,
       allSteps: true,
+      modelPath: null,
     });
+  });
+
+  it("parses --model and refuses it without a path", () => {
+    assert.equal(parseArgs(["dist/demo.html", "--model", "lesson/model.mjs", "--fast"]).modelPath, "lesson/model.mjs");
+    assert.equal(parseArgs(["--model", "m.mjs", "dist/demo.html"]).file, "dist/demo.html");
+    assert.throws(() => parseArgs(["dist/demo.html", "--model"]), /--model needs a path/);
+    assert.throws(() => parseArgs(["dist/demo.html", "--model", "--fast"]), /--model needs a path/);
   });
 });

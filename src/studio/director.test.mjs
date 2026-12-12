@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { studioPage, esc } from "./director.mjs";
+import { stepParams as auditStepParams } from "../../scripts/lib/narration-audit.mjs";
 
 const sampleSpec = () => ({
   title: "High-Bypass Turbofan",
@@ -392,6 +393,7 @@ function runRuntime(spec, opts = {}) {
   return {
     api: windowMock.__studio,
     errors,
+    el: (id) => ids.get(id),
     stepFrame(deltaMs) {
       nowMs += deltaMs;
       const cb = rafCallback;
@@ -551,4 +553,25 @@ test("3-arg simModel(params, variant, t) receives live elapsed seconds on tick w
   r2.stepFrame(16);
   r2.stepFrame(16);
   assert.equal(r2.sandbox.__sim2Count, countAfterInit);
+});
+
+// The narration audit (scripts/lib/narration-audit.mjs) checks numbers against the model with the
+// inputs each step starts with; they must be the player's own, in every variant.
+test("the narration audit's stepParams equals the player's step inputs in every variant", () => {
+  const spec = sampleSpec();
+  spec.variants = [
+    { name: "airliner", label: "Airliner", defaults: { bypassRatio: 8, throttle: 0.85 } },
+    { name: "fighter", label: "Fighter", defaults: { bypassRatio: 1, throttle: 0.85 } },
+    { name: "cruise", label: "Cruise", defaults: { bypassRatio: 8, throttle: 0.6 } },
+  ];
+  spec.steps = spec.steps.map((s, i) => ({ ...s, sim: i === 0 ? { throttle: 0.85, bypassRatio: 8 } : { throttle: 0.4 } }));
+  const config = extractConfig(studioPage(spec));
+  const rt = runRuntime(spec);
+  for (const v of config.variants) {
+    for (let k = 0; k < config.steps.length; k++) {
+      rt.api.setVariant(v.name);
+      rt.api.seekStep(k);
+      assert.deepEqual({ ...rt.api.state().params }, auditStepParams(config, k, v.name), `step ${k} under ${v.name}`);
+    }
+  }
 });

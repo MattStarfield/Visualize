@@ -30,11 +30,11 @@ function safeJson(data) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-function safeScript(src) {
+export function safeScript(src) {
   return String(src ?? "").replace(/<\/(script)/gi, "<\\/$1");
 }
 
-function stripExports(src) {
+export function stripExports(src) {
   return String(src ?? "").replace(
     /^\s*export\s+(?:default\s+)?(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm,
     "",
