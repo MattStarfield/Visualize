@@ -2,6 +2,18 @@
 // Automated Headless Chrome Visual QA & Strict Content Correctness Gate for Studio pages.
 //
 //   node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]
+//                                 [--review-shots] [--model <model.mjs>]
+//
+// --review-shots (needs --shots) also writes <shots>/review/: every step of every variant at
+// 1280x800 in light theme, step 0 and the last step of every variant in dark theme, contact sheets of
+// at most four tiles, and manifest.json listing every tile and sheet with its SHA-256. With
+// phoneView, every step of every variant at 393x852 too, six tiles to a sheet.
+//
+// --model <model.mjs> checks the narration against the model (scripts/lib/narration-audit.mjs): every
+// number in a step's narration and callouts must be a model value at that step in every variant, a
+// model constant or a number in the model's header; a challenge whose prompt pins a control ("keep
+// Issues at 8") must accept only that value; every challenge must be solvable in every variant; and
+// the page must embed this model. With --shots it writes <shots>/review/model-table.json.
 //
 // --nav-timeout is how long each page load may take, in milliseconds (default 20000); 0 is refused,
 // although Puppeteer would read it as no limit.
@@ -16,6 +28,9 @@ import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
 import { readStudioConfig } from "./lib/studio-config.mjs";
 import { computeContentSha256 } from "./lib/content-hash.mjs";
+import { renderSheet, sheetLayout } from "./lib/contact-sheet.mjs";
+import { auditChallenges, auditNumbers, headerNumbers, modelConstants, modelTable } from "./lib/narration-audit.mjs";
+import { safeScript, stripExports } from "../src/studio/director.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
@@ -451,6 +466,8 @@ export function parseArgs(argv) {
   let fast = false;
   let allSteps = false;
   let navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS;
+  let reviewShots = false;
+  let modelPath = null;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--shots") {
@@ -459,6 +476,13 @@ export function parseArgs(argv) {
       fast = true;
     } else if (arg === "--all-steps") {
       allSteps = true;
+    } else if (arg === "--review-shots") {
+      reviewShots = true;
+    } else if (arg === "--model") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error("--model needs a path to model.mjs");
+      modelPath = value;
+      i++;
     } else if (arg === "--nav-timeout") {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("--")) {
@@ -470,14 +494,15 @@ export function parseArgs(argv) {
       navTimeoutMs = parseNavTimeout(arg.slice("--nav-timeout=".length));
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]",
+        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>]",
       );
       process.exit(0);
     } else if (!arg.startsWith("--") && !file) {
       file = arg;
     }
   }
-  return { file, shotsDir, fast, allSteps, navTimeoutMs };
+  if (reviewShots && !shotsDir) throw new Error("--review-shots needs --shots <dir>");
+  return { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath };
 }
 
 async function launchStudioChrome() {
@@ -1059,6 +1084,165 @@ async function learnerOrderChallengeNotes(browser, url, vp, tryOutSteps, variant
   return notes;
 }
 
+export const REVIEW_DIR = "review";
+export const REVIEW_VIEWPORT = Object.freeze({ label: "1280x800", width: 1280, height: 800 });
+export const REVIEW_PHONE_VIEWPORT = Object.freeze({ label: "393x852", width: 393, height: 852, phone: true });
+
+// The review tiles in sheet order: light tiles by variant then step, then dark tiles (step 0 and the
+// last step of each variant), then phone tiles by variant then step. A page without variants counts
+// as one variant named "default". File names use the variant's index, because names are free text.
+export function reviewTilePlan({ stepCount, variantNames, phoneView }) {
+  const variants = variantNames.length ? variantNames : ["default"];
+  const last = Math.max(0, stepCount - 1);
+  const light = [];
+  const dark = [];
+  const phone = [];
+  variants.forEach((variant, vi) => {
+    for (let k = 0; k < stepCount; k++) {
+      light.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-light.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: REVIEW_VIEWPORT.label });
+    }
+    for (const k of last > 0 ? [0, last] : [0]) {
+      dark.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-dark.png`, step: k, variant, variantIndex: vi, theme: "dark", viewport: REVIEW_VIEWPORT.label });
+    }
+    if (phoneView) {
+      for (let k = 0; k < stepCount; k++) {
+        phone.push({ file: `${REVIEW_DIR}/phone-step${k}-v${vi}.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: REVIEW_PHONE_VIEWPORT.label });
+      }
+    }
+  });
+  return { desktop: [...light, ...dark], phone };
+}
+
+// Captures the review tiles, each variant on a freshly loaded page (the player keeps a solved
+// challenge solved across variants, so a reused page would show "Verified" in later shots), then the
+// contact sheets and review/manifest.json. Every page load takes the gate's navigation timeout.
+// Returns { failures, files, manifestSha256 }; `files` are every PNG written.
+async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTimeoutMs }) {
+  const failures = [];
+  const files = [];
+  const reviewDir = join(shotsDir, REVIEW_DIR);
+  rmSync(reviewDir, { recursive: true, force: true });
+  mkdirSync(reviewDir, { recursive: true });
+
+  const stepCount = Array.isArray(parsedConfig?.steps) ? parsedConfig.steps.length : 0;
+  const variantNames = (Array.isArray(parsedConfig?.variants) ? parsedConfig.variants : [])
+    .map((v) => String(v?.name ?? ""))
+    .filter(Boolean);
+  const phoneView = parsedConfig?.phoneView === true;
+  const plan = reviewTilePlan({ stepCount, variantNames, phoneView });
+
+  async function shootVariant(vp, vi, tiles) {
+    const page = await browser.newPage();
+    const errs = [];
+    page.on("pageerror", (err) => errs.push(`pageerror: ${err?.message ?? String(err)}`));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errs.push(`console.error: ${msg.text()}`);
+    });
+    try {
+      await page.evaluateOnNewDocument(installPageProbes);
+      await page.setViewport({
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: 1,
+        isMobile: Boolean(vp.phone),
+        hasTouch: Boolean(vp.phone),
+      });
+      await page.goto(url, { waitUntil: "load", timeout: navTimeoutMs });
+      await page.waitForFunction(() => Boolean(window.__studio), { timeout: 6000 });
+      await page.evaluate(() => document.fonts?.ready).catch(() => {});
+      await settleFrames(page, 6);
+      // The variant first, then each step: the step's own inputs then hold under the variant.
+      if (variantNames.length) {
+        await page.evaluate((name) => window.__studio.setVariant(name), variantNames[vi]);
+      }
+      for (const tile of tiles) {
+        await page.evaluate(
+          ({ step, theme }) => {
+            window.__studio.toggleControls?.(false);
+            window.__studio.setTheme(theme);
+            window.__studio.seekStep(step);
+          },
+          tile,
+        );
+        await waitForTransition(page, 380);
+        const full = join(shotsDir, tile.file);
+        await page.screenshot({ path: full });
+        files.push(full);
+      }
+      const rejections = await page.evaluate(() => window.__studioQaRejections || []);
+      for (const r of rejections) errs.push(`unhandledrejection: ${r}`);
+    } finally {
+      await page.close();
+    }
+    for (const e of errs) failures.push(`[review ${vp.label} variant ${vi}] ${e}`);
+  }
+
+  const variantCount = Math.max(1, variantNames.length);
+  for (let vi = 0; vi < variantCount; vi++) {
+    await shootVariant(REVIEW_VIEWPORT, vi, plan.desktop.filter((t) => t.variantIndex === vi));
+    if (phoneView) await shootVariant(REVIEW_PHONE_VIEWPORT, vi, plan.phone.filter((t) => t.variantIndex === vi));
+  }
+
+  const caption = (t) => `step ${t.step} · ${t.variant} · ${t.viewport === REVIEW_VIEWPORT.label ? t.theme : "phone"}`;
+  const withPaths = (tiles) => tiles.map((t) => ({ ...t, path: join(shotsDir, t.file), caption: caption(t) }));
+  const manifestTiles = [];
+  const manifestSheets = [];
+  const sheetSets = [
+    { tiles: plan.desktop, vp: REVIEW_VIEWPORT, perSheet: 4, cols: 2, prefix: "sheet" },
+    { tiles: plan.phone, vp: REVIEW_PHONE_VIEWPORT, perSheet: 6, cols: 3, prefix: "phone-sheet" },
+  ];
+  for (const set of sheetSets) {
+    const sheets = sheetLayout(withPaths(set.tiles), { perSheet: set.perSheet, cols: set.cols });
+    for (let n = 0; n < sheets.length; n++) {
+      const sheet = sheets[n];
+      const file = `${REVIEW_DIR}/${set.prefix}-${String(n + 1).padStart(2, "0")}.png`;
+      const full = join(shotsDir, file);
+      await renderSheet(browser, sheet, full, { tileWidth: set.vp.width, tileHeight: set.vp.height, navTimeoutMs });
+      files.push(full);
+      manifestSheets.push({
+        file,
+        viewport: set.vp.label,
+        cols: sheet.cols,
+        rows: sheet.rows,
+        sha256: createHash("sha256").update(readFileSync(full)).digest("hex"),
+        tiles: sheet.tiles.map((t) => t.file),
+      });
+      for (const t of sheet.tiles) {
+        manifestTiles.push({
+          file: t.file,
+          step: t.step,
+          variant: t.variant,
+          variantIndex: t.variantIndex,
+          theme: t.theme,
+          viewport: t.viewport,
+          sheet: file,
+          cell: t.cell,
+          sha256: createHash("sha256").update(readFileSync(t.path)).digest("hex"),
+        });
+      }
+    }
+  }
+
+  const manifest = {
+    schema_version: 1,
+    viewport: REVIEW_VIEWPORT.label,
+    phone_viewport: phoneView ? REVIEW_PHONE_VIEWPORT.label : null,
+    steps: stepCount,
+    variants: variantNames.length ? variantNames : ["default"],
+    tiles: manifestTiles,
+    sheets: manifestSheets,
+  };
+  const manifestText = JSON.stringify(manifest, null, 2) + "\n";
+  writeFileSync(join(reviewDir, "manifest.json"), manifestText);
+  return {
+    failures,
+    files,
+    tileCount: manifestTiles.length,
+    sheetCount: manifestSheets.length,
+    manifestSha256: createHash("sha256").update(manifestText).digest("hex"),
+  };
+}
+
 async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser", navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS }) {
   const failures = [];
   const savedShots = [];
@@ -1627,11 +1811,48 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
   return { failures, savedShots, stepCount, variantNames, notes, phoneView };
 }
 
+// Imports the model (the lesson's own code, run where the gate runs the lesson) and checks the
+// page's narration and challenges against it. Returns { failures, lines, table }.
+async function auditAgainstModel(html, config, absModel) {
+  const failures = [];
+  const lines = [];
+  if (!existsSync(absModel)) {
+    return { failures: [`numbers: --model file not found: ${absModel}`], lines: ["numbers: not run (no model file)"], table: null };
+  }
+  const src = readFileSync(absModel, "utf8");
+  if (!html.includes(safeScript(stripExports(src)))) {
+    failures.push(`numbers: the page does not contain this model (${absModel}); rebuild the page from it`);
+  }
+  let mod;
+  try {
+    mod = await import(`${pathToFileURL(absModel).href}?t=${Date.now()}`);
+  } catch (err) {
+    return { failures: [...failures, `numbers: cannot import the model: ${err?.message ?? err}`], lines: ["numbers: not run"], table: null };
+  }
+  if (typeof mod.simModel !== "function") {
+    return { failures: [...failures, "numbers: the model exports no simModel function"], lines: ["numbers: not run"], table: null };
+  }
+  const numbers = auditNumbers({
+    config,
+    simModel: mod.simModel,
+    constants: modelConstants(mod),
+    headerNums: headerNumbers(src),
+  });
+  const variants = Array.isArray(config?.variants) && config.variants.length ? config.variants.length : 1;
+  lines.push(`numbers: ${numbers.checked} checked in ${variants} variant${variants === 1 ? "" : "s"}, ${numbers.failures.length} failed`);
+  failures.push(...numbers.failures.map((f) => `numbers: ${f}`));
+  const challenges = auditChallenges({ config, simModel: mod.simModel });
+  const pinCount = challenges.tables.reduce((n, t) => n + t.pins.length, 0);
+  lines.push(`challenges: ${challenges.tables.length} checked (${pinCount} pinned control${pinCount === 1 ? "" : "s"}), ${challenges.failures.length} failed`);
+  failures.push(...challenges.failures.map((f) => `challenge: ${f}`));
+  return { failures, lines, table: modelTable({ config, simModel: mod.simModel, challengeTables: challenges.tables }) };
+}
+
 async function main() {
-  const { file, shotsDir, fast, allSteps, navTimeoutMs } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
-      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>]",
+      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>]",
     );
     process.exit(1);
   }
@@ -1646,11 +1867,25 @@ async function main() {
   const parsedConfig = parseStudioConfigFromHtml(html);
   const allFailures = [...checkPageSize(Buffer.byteLength(html))];
 
-  // Remove the previous pass stamp before anything else, so no failure (a thrown page-load timeout
-  // included) leaves a stamp from an earlier run beside new or missing shots.
+  // Remove the previous pass stamp and review folder before anything else, so no failure (a thrown
+  // page-load timeout included) leaves a stamp or review shots from an earlier run beside new shots.
   const absShotsDir = shotsDir ? resolve(shotsDir) : null;
   const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
-  if (stampPath) rmSync(stampPath, { force: true });
+  if (stampPath) {
+    rmSync(stampPath, { force: true });
+    rmSync(join(absShotsDir, REVIEW_DIR), { recursive: true, force: true });
+  }
+
+  // The narration-vs-model checks need no browser, so they run in --fast too.
+  let table = null;
+  if (modelPath) {
+    const audit = await auditAgainstModel(html, parsedConfig, resolve(modelPath));
+    for (const line of audit.lines) console.log(`studio: ${line}`);
+    allFailures.push(...audit.failures);
+    table = audit.table;
+  } else {
+    console.log("studio: numbers: skipped (no --model)");
+  }
 
   const url = pathToFileURL(absFile).href;
   // Desktop sizes, a phone held upright and a phone held sideways. --fast keeps one desktop size and
@@ -1669,6 +1904,7 @@ async function main() {
   const browser = await launchStudioChrome();
   const ua = await browser.version().catch(() => "this browser");
   let savedShots = [];
+  let review = null;
   let stepsSummary = 0;
   let variantsSummary = 0;
   const notes = [];
@@ -1694,11 +1930,24 @@ async function main() {
         variantsSummary = res.variantNames.length;
       }
     }
+    if (reviewShots) {
+      review = await captureReviewShots(browser, url, { shotsDir: absShotsDir, parsedConfig, navTimeoutMs });
+      allFailures.push(...review.failures);
+    }
   } finally {
     await browser.close();
   }
 
   for (const n of notes) console.log(`studio: ${n}`);
+  if (table && absShotsDir) {
+    mkdirSync(join(absShotsDir, REVIEW_DIR), { recursive: true });
+    writeFileSync(join(absShotsDir, REVIEW_DIR, "model-table.json"), JSON.stringify(table, null, 2) + "\n");
+  }
+  if (review) {
+    console.log(
+      `studio: review shots: ${review.tileCount} tiles in ${review.sheetCount} sheets (${join(absShotsDir, REVIEW_DIR, "manifest.json")})`,
+    );
+  }
 
   if (savedShots.length) {
     console.log("Saved Studio QA screenshots:");
@@ -1734,7 +1983,7 @@ async function main() {
     // The stamp binds the page's content hash and every PNG this run wrote, so a review can be
     // checked by hashes instead of file times (references/studio-qa.md, "Content hash").
     const shotSha256s = {};
-    for (const p of savedShots) {
+    for (const p of [...savedShots, ...(review?.files ?? [])]) {
       shotSha256s[relative(absShotsDir, p).split(sep).join("/")] = createHash("sha256").update(readFileSync(p)).digest("hex");
     }
     mkdirSync(absShotsDir, { recursive: true });
@@ -1746,6 +1995,7 @@ async function main() {
           htmlSha256,
           contentSha256,
           shotSha256s,
+          ...(review ? { manifestSha256: review.manifestSha256 } : {}),
           file: absFile,
           steps: stepsSummary,
           variants: variantsSummary,

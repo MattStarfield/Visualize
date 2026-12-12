@@ -91,6 +91,49 @@ node <dir>/build.mjs && node scripts/check-studio.mjs dist/<slug>.html --shots <
 - **Variant clicks** (full mode). For each step and variant, the inputs after seeking the step and clicking the variant must equal those after seeking the step under that variant. The gate also prints which single variant clicks complete each challenge in learner order.
 - **Page size.** A page over 8 MiB fails.
 
+### Review shots and contact sheets (`--review-shots`)
+
+`--review-shots` (with `--shots`) also writes `<dir>/shots/review/`, so the verifiers see the whole lesson
+rather than four frames:
+
+- every step of every variant at 1280 × 800 in light theme, and step 0 and the last step of every
+  variant in dark theme (a page without variants counts as one variant named `default`); each
+  variant is shot on a freshly loaded page, variant first, then each step;
+- with `phoneView: true`, every step of every variant at 393 × 852 as well;
+- contact sheets: up to four 1280 × 800 tiles in a 2 × 2 sheet (`sheet-NN.png`, at most 2560 × 1600),
+  phone tiles six to a 3 × 2 sheet (`phone-sheet-NN.png`); each tile carries a 20 px caption strip
+  (`step k · variant · theme`), and light and dark tiles never share a sheet;
+- `manifest.json`: every tile (file, step, variant, theme, viewport, sheet, cell, SHA-256) and every
+  sheet with its SHA-256. The pass stamp records the manifest's SHA-256.
+
+At the size a vision model reads an image, a 2 × 2 sheet keeps each tile at about 95% of its CSS-pixel
+size, so four tiles cost about what one full-resolution frame costs. The full-size tiles stay beside
+the sheets for zooming in. A `--shots` run deletes `review/` first.
+
+### Narration against the model (`--model <dir>/model.mjs`)
+
+With `--model`, the gate imports the model and checks the page against it (no browser needed, so
+`--fast` runs it too; without `--model` it prints `numbers: skipped (no --model)`):
+
+- **Numbers.** Every number in a step's narration (its shown text) and callouts must be a scalar output
+  or input of `simModel` with that step's inputs, in every variant; an exported numeric constant of
+  the model; or a number stated in the model's header comment (citations, ISO dates and `#N` removed).
+  So a sourced figure is backed by citing it in the header. Digits count with a glued unit (`5V`),
+  `k`/`M`, `thousand`/`million`, `%` or a thousands separator; cardinal words count (`twenty-five`),
+  but "one" alone does not; `N1` or `LM74800` are not numbers. A value matches within 0.5%, also after
+  ×1000, ×10⁶ or ÷1000, and a percent matches a 0–1 value ×100. A coincidental match passes: this
+  catches blatant mismatches, and the facts verifier still reads the model.
+- **Challenges.** Challenge text states a goal, so it is not checked by the number rule. Instead each
+  challenge's check is compiled as the page compiles it and swept over the controls' grid in every
+  variant (at most 60,000 states; long axes thinned to about nine values). A challenge whose check
+  accepts no state fails as unsolvable. When the prompt pins a control by its label ("keep Issues at
+  8"), every accepted state must hold that value.
+- **The page's model.** The page must embed this `model.mjs`.
+
+With `--shots`, the gate writes `review/model-table.json`: per step and variant the inputs and scalar
+outputs, and per challenge and variant whether it is solvable and the accepted values of each control.
+A model whose `simModel` takes a third argument (time) is evaluated at `t = 0` and flagged.
+
 ## Stage 4 — MANDATORY 2 Parallel Fresh-Context Final Verifiers (Zero Self-Review)
 
 > **HARD RULE:** The Builder MUST NEVER self-review. After Stage 3 exits `0`, generate the verifier briefs and dispatch **both** fresh-context, read-only verifiers **in parallel** before recording voiceover.

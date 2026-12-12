@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import vm from "node:vm";
 import { studioPage, esc, normalizeVoice } from "./director.mjs";
 import { normalizeDisplayText } from "../../scripts/studio-voice.mjs";
+import { stepParams as auditStepParams } from "../../scripts/lib/narration-audit.mjs";
 
 const sampleSpec = () => ({
   title: "High-Bypass Turbofan",
@@ -966,5 +967,26 @@ test("the runtime's caption function is a copy of normalizeDisplayText", () => {
   const displayText = new Function("raw", m[1]);
   for (const text of [...CAPTION_CASES, null, undefined, 7, "[x|y]{z}"]) {
     assert.equal(displayText(text), normalizeDisplayText(text), JSON.stringify(text));
+  }
+});
+
+// The narration audit (scripts/lib/narration-audit.mjs) checks numbers against the model with the
+// inputs each step starts with; they must be the player's own, in every variant.
+test("the narration audit's stepParams equals the player's step inputs in every variant", () => {
+  const spec = sampleSpec();
+  spec.variants = [
+    { name: "airliner", label: "Airliner", defaults: { bypassRatio: 8, throttle: 0.85 } },
+    { name: "fighter", label: "Fighter", defaults: { bypassRatio: 1, throttle: 0.85 } },
+    { name: "cruise", label: "Cruise", defaults: { bypassRatio: 8, throttle: 0.6 } },
+  ];
+  spec.steps = spec.steps.map((s, i) => ({ ...s, sim: i === 0 ? { throttle: 0.85, bypassRatio: 8 } : { throttle: 0.4 } }));
+  const config = extractConfig(studioPage(spec));
+  const rt = runRuntime(spec);
+  for (const v of config.variants) {
+    for (let k = 0; k < config.steps.length; k++) {
+      rt.api.setVariant(v.name);
+      rt.api.seekStep(k);
+      assert.deepEqual({ ...rt.api.state().params }, auditStepParams(config, k, v.name), `step ${k} under ${v.name}`);
+    }
   }
 });
