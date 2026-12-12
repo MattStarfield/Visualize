@@ -10,11 +10,12 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
 import { readStudioConfig } from "./lib/studio-config.mjs";
+import { computeContentSha256 } from "./lib/content-hash.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
@@ -1645,6 +1646,12 @@ async function main() {
   const parsedConfig = parseStudioConfigFromHtml(html);
   const allFailures = [...checkPageSize(Buffer.byteLength(html))];
 
+  // Remove the previous pass stamp before anything else, so no failure (a thrown page-load timeout
+  // included) leaves a stamp from an earlier run beside new or missing shots.
+  const absShotsDir = shotsDir ? resolve(shotsDir) : null;
+  const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
+  if (stampPath) rmSync(stampPath, { force: true });
+
   const url = pathToFileURL(absFile).href;
   // Desktop sizes, a phone held upright and a phone held sideways. --fast keeps one desktop size and
   // the upright phone.
@@ -1704,8 +1711,14 @@ async function main() {
     console.log("  5. Final step & challenge card: floating challenge card stays clear of the primary visual focal point.");
   }
 
-  const absShotsDir = shotsDir ? resolve(shotsDir) : null;
-  const stampPath = absShotsDir ? join(absShotsDir, CHECK_STAMP_FILE) : null;
+  // The content hash needs STUDIO_CONFIG.voice to be the config's last key; a page where it is not
+  // cannot keep a review through the voice step, so it fails here rather than at verify.
+  let contentSha256 = null;
+  try {
+    contentSha256 = computeContentSha256(readFileSync(absFile));
+  } catch (err) {
+    allFailures.push(`content hash: ${err?.message ?? err}`);
+  }
 
   if (allFailures.length) {
     if (stampPath) {
@@ -1716,7 +1729,14 @@ async function main() {
   }
 
   if (stampPath) {
-    const htmlSha256 = createHash("sha256").update(readFileSync(absFile)).digest("hex");
+    const pageBuf = readFileSync(absFile);
+    const htmlSha256 = createHash("sha256").update(pageBuf).digest("hex");
+    // The stamp binds the page's content hash and every PNG this run wrote, so a review can be
+    // checked by hashes instead of file times (references/studio-qa.md, "Content hash").
+    const shotSha256s = {};
+    for (const p of savedShots) {
+      shotSha256s[relative(absShotsDir, p).split(sep).join("/")] = createHash("sha256").update(readFileSync(p)).digest("hex");
+    }
     mkdirSync(absShotsDir, { recursive: true });
     writeFileSync(
       stampPath,
@@ -1724,6 +1744,8 @@ async function main() {
         {
           status: "passed",
           htmlSha256,
+          contentSha256,
+          shotSha256s,
           file: absFile,
           steps: stepsSummary,
           variants: variantsSummary,

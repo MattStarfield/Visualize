@@ -12,8 +12,16 @@ import {
   buildReviewBrief,
   computeFileSha256,
   computeHtmlSha256,
+  shotPath,
   verifyReviewFile,
 } from "./studio-review.mjs";
+import {
+  clipTextMismatches,
+  computeContentSha256,
+  stripVoice,
+  topLevelEntries,
+} from "./lib/content-hash.mjs";
+import { normalizeDisplayText } from "./studio-voice.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
@@ -74,7 +82,7 @@ ${extraBody}
 `;
 }
 
-function writeFreshShots(shotsDir, offsetMs = 2000, htmlForStamp = null) {
+function writeFreshShots(shotsDir, offsetMs = 2000, htmlForStamp = null, { contentStamp = false } = {}) {
   mkdirSync(shotsDir, { recursive: true });
   const futureDate = new Date(Date.now() + offsetMs);
   const shas = {};
@@ -92,6 +100,7 @@ function writeFreshShots(shotsDir, offsetMs = 2000, htmlForStamp = null) {
       JSON.stringify({
         status: "passed",
         htmlSha256: computeHtmlSha256(htmlForStamp),
+        ...(contentStamp ? { contentSha256: computeContentSha256(htmlForStamp), shotSha256s: { ...shas } } : {}),
         timestamp: new Date().toISOString(),
       }),
       "utf8",
@@ -751,5 +760,291 @@ describe("scripts/studio-review.mjs fresh-context final verifier gate", () => {
     const badFacts = verifyReviewFile({ htmlPath, reviewPath, modelPath, shotsDir });
     assert.equal(badFacts.ok, false);
     assert.ok(badFacts.errors.some((e) => /"conceptual\.verifiedFacts" must be an array/.test(e)));
+  });
+});
+
+// ---- Content hash (the page with STUDIO_CONFIG.voice set to null) ----------------------------------
+
+// A page as studioPage writes it: STUDIO_CONFIG with `voice` as its last key.
+function makePage(cfg, voice = null) {
+  return `<!doctype html>
+<html>
+<body>
+<script>
+function simModel(p) { return { ...p }; }
+const STUDIO_CONFIG = ${JSON.stringify({ ...cfg, voice })};
+(function () {})(STUDIO_CONFIG);
+</script>
+</body>
+</html>
+`;
+}
+
+const seamCfg = () => ({
+  sceneId: "seam-demo",
+  title: "Seam demo",
+  variants: [
+    { name: "busy", label: "Busy", defaults: { slots: 2 } },
+    { name: "quiet", label: "Quiet", defaults: { slots: 6 } },
+  ],
+  controls: [{ id: "slots", label: "Slots", min: 1, max: 10, unit: "" }],
+  steps: [
+    { step: 0, tab: "One", title: "One", narration: "Press [LM74800|L M seven four eight hundred] now.", sim: {}, callouts: [] },
+    { step: 1, tab: "Two", title: "Two", narration: "  Check {N}1   twice. ", sim: {}, callouts: [] },
+    { step: 2, tab: "Quiet", title: "Quiet", narration: "", sim: {}, callouts: [] },
+  ],
+});
+
+// The pin's voice shape: { voice, variants: { [name]: [clip | null] } }; clip text in display form.
+function pinVoice(cfg, edit = {}) {
+  const clips = cfg.steps.map((s, k) =>
+    s.narration.trim()
+      ? { duration: 2, type: "audio/mpeg", audio: `QUJD${k}`, text: edit[k] ?? normalizeDisplayText(s.narration) }
+      : null,
+  );
+  return { voice: "af_heart", variants: { busy: clips, quiet: clips.map((c) => (c ? { ...c } : null)) } };
+}
+
+// Sub D's pooled shape: { voice, pool: [{ type, audio }], variants: { [name]: [{ duration, text, src } | null] } }.
+function pooledVoice(cfg) {
+  const pool = [];
+  const list = cfg.steps.map((s) => {
+    if (!s.narration.trim()) return null;
+    pool.push({ type: "audio/mpeg", audio: `UE9PTA${pool.length}` });
+    return { duration: 2, text: normalizeDisplayText(s.narration), src: pool.length - 1 };
+  });
+  return { voice: "af_heart", pool, variants: { busy: list, quiet: list } };
+}
+
+function contentReview(html, shotSha256s, extra = {}) {
+  return {
+    reviewer: "independent",
+    round: 1,
+    htmlSha256: computeHtmlSha256(html),
+    contentSha256: computeContentSha256(html),
+    modelSha256: null,
+    shotSha256s,
+    sceneId: "seam-demo",
+    conceptual: { status: "pass", summary: "ok", blockers: [], nits: [] },
+    visual: { status: "pass", summary: "ok", blockers: [], nits: [] },
+    ...extra,
+  };
+}
+
+describe("content hash: stripVoice and computeContentSha256", () => {
+  it("replaces only the value of the top-level voice key, even when it holds a nested \"voice\"", () => {
+    const html = makePage(seamCfg(), pinVoice(seamCfg()));
+    assert.match(html, /"voice":"af_heart"/);
+    const stripped = stripVoice(html);
+    assert.ok(stripped.endsWith(html.slice(html.indexOf("(function () {})"))));
+    assert.equal(stripped, makePage(seamCfg(), null));
+  });
+
+  it("gives a voiced page and its unvoiced build the same content hash, equal to the plain hash", () => {
+    const plain = makePage(seamCfg(), null);
+    const voiced = makePage(seamCfg(), pooledVoice(seamCfg()));
+    assert.notEqual(computeHtmlSha256(voiced), computeHtmlSha256(plain));
+    assert.equal(computeContentSha256(voiced), computeContentSha256(plain));
+    assert.equal(computeContentSha256(plain), computeHtmlSha256(plain));
+    assert.equal(computeContentSha256(Buffer.from(voiced)), computeContentSha256(plain));
+  });
+
+  it("changes when the page changes outside the voice value", () => {
+    const cfg = seamCfg();
+    const edited = seamCfg();
+    edited.steps[0].narration = "Press the other button now.";
+    assert.notEqual(computeContentSha256(makePage(edited)), computeContentSha256(makePage(cfg)));
+  });
+
+  it("reads the page's own (last) config and ignores an earlier STUDIO_CONFIG mention", () => {
+    const html = makePage(seamCfg(), pinVoice(seamCfg())).replace(
+      "function simModel",
+      'const STUDIO_CONFIG = {"voice":{"x":1},"z":2};\nfunction simModel',
+    );
+    assert.equal(stripVoice(html).includes('{"voice":{"x":1},"z":2}'), true);
+  });
+
+  it("refuses a config whose voice key is not last, naming the key after it", () => {
+    const html = makePage(seamCfg(), pinVoice(seamCfg())).replace('"sceneId":"seam-demo",', "").replace(
+      /\};\n\(function/,
+      ',"sceneId":"seam-demo"};\n(function',
+    );
+    assert.throws(() => computeContentSha256(html), /not the last key: "sceneId" follows it/);
+  });
+
+  it("refuses a second top-level voice key and a page that is not valid UTF-8", () => {
+    const html = makePage(seamCfg(), null).replace('{"sceneId"', '{"voice":{"a":1},"sceneId"');
+    assert.throws(() => stripVoice(html), /more than one top-level "voice"/);
+    assert.throws(() => computeContentSha256(Buffer.from([0xff, 0xfe, 0x41])), /not valid UTF-8/);
+  });
+
+  it("leaves a config without a voice key unchanged", () => {
+    const html = makeFixtureHtml("no-voice");
+    assert.equal(stripVoice(html), html);
+  });
+
+  it("lists top-level keys with braces, commas and quotes inside strings", () => {
+    const text = '{"a":"x,}{\\"","b":[1,{"c":2}],"voice":{"voice":"af"}}';
+    assert.deepEqual(
+      topLevelEntries(text, 0, text.length).map((e) => [e.key, text.slice(e.valueStart, e.valueEnd)]),
+      [["a", '"x,}{\\""'], ["b", '[1,{"c":2}]'], ["voice", '{"voice":"af"}']],
+    );
+  });
+});
+
+describe("content hash: clipTextMismatches", () => {
+  it("passes the pin shape, the pooled shape, a bare list and no voice", () => {
+    const cfg = seamCfg();
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice: pinVoice(cfg) }), []);
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice: pooledVoice(cfg) }), []);
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice: pinVoice(cfg).variants.busy }), []);
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice: null }), []);
+  });
+
+  it("uses the first list for a variant without its own, as the player does", () => {
+    const cfg = seamCfg();
+    const voice = pinVoice(cfg);
+    delete voice.variants.quiet;
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice }), []);
+  });
+
+  it("names the step and the variant of a clip whose text differs", () => {
+    const cfg = seamCfg();
+    const voice = pinVoice(cfg);
+    voice.variants.quiet[1] = { ...voice.variants.quiet[1], text: "Check N1 three times." };
+    const out = clipTextMismatches({ ...cfg, voice });
+    assert.equal(out.length, 1);
+    assert.match(out[0], /^step 1 \[quiet\]: clip text "Check N1 three times\." is not the narration "Check N1 twice\."/);
+  });
+
+  it("accepts a null clip only on a step with nothing to speak", () => {
+    const cfg = seamCfg();
+    const voice = pooledVoice(cfg);
+    assert.equal(voice.variants.busy[2], null);
+    assert.deepEqual(clipTextMismatches({ ...cfg, voice }), []);
+    const missing = pooledVoice(cfg);
+    missing.variants = { busy: [...missing.variants.busy], quiet: missing.variants.quiet };
+    missing.variants.busy[0] = null;
+    assert.match(clipTextMismatches({ ...cfg, voice: missing })[0], /^step 0 \[busy\]: no clip, but the step has narration/);
+  });
+
+  it("fails a list with the wrong number of clips", () => {
+    const cfg = seamCfg();
+    const voice = pinVoice(cfg);
+    voice.variants.busy = voice.variants.busy.slice(0, 2);
+    assert.ok(clipTextMismatches({ ...cfg, voice }).some((m) => /variant busy: the voice has 2 clips for 3 steps/.test(m)));
+  });
+});
+
+describe("verify by content hash (a review that records contentSha256)", () => {
+  // Reviewed unvoiced, then voiced: the stamp and PNGs are from before the voice step.
+  function voicedCase(name, voiceFor = pinVoice) {
+    const dir = join(TMP_ROOT, name);
+    mkdirSync(dir, { recursive: true });
+    const htmlPath = join(dir, "page.html");
+    const shotsDir = join(dir, "shots");
+    const reviewPath = join(dir, "review.json");
+    const plain = makePage(seamCfg(), null);
+    const shas = writeFreshShots(shotsDir, -60_000, plain, { contentStamp: true });
+    writeFileSync(reviewPath, JSON.stringify(contentReview(plain, shas)), "utf8");
+    writeFileSync(htmlPath, makePage(seamCfg(), voiceFor(seamCfg())), "utf8");
+    return { dir, htmlPath, shotsDir, reviewPath, plain, shas };
+  }
+
+  it("passes a voiced copy of the reviewed page with the unvoiced stamp and PNGs older than the page", () => {
+    const c = voicedCase("content-voiced");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.deepEqual(res.errors, []);
+    assert.equal(res.ok, true);
+    assert.equal(res.hashLabel, "content sha256");
+    assert.equal(res.shortSha, computeContentSha256(c.plain).slice(0, 12));
+    const cli = execFileSync("node", [STUDIO_REVIEW, "verify", c.htmlPath, "--review", c.reviewPath, "--shots", c.shotsDir], { encoding: "utf8" });
+    assert.match(cli, /content sha256: [0-9a-f]{12}/);
+  });
+
+  it("passes Sub D's pooled voice shape", () => {
+    const c = voicedCase("content-pooled", pooledVoice);
+    assert.deepEqual(verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir }).errors, []);
+  });
+
+  it("fails a voiced copy whose one clip text differs, naming the step and the variant", () => {
+    const c = voicedCase("content-cliptext");
+    const voice = pinVoice(seamCfg(), { 0: "Press LM74800 later." });
+    writeFileSync(c.htmlPath, makePage(seamCfg(), voice), "utf8");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => /Narration caption differs .*step 0 \[busy\]/.test(e)));
+    assert.ok(res.errors.some((e) => /step 0 \[quiet\]/.test(e)));
+  });
+
+  it("fails a page edited outside its voice value", () => {
+    const c = voicedCase("content-edited");
+    const cfg = seamCfg();
+    cfg.title = "Seam demo, edited";
+    writeFileSync(c.htmlPath, makePage(cfg, pinVoice(cfg)), "utf8");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => /Stale or mismatched contentSha256/.test(e)));
+  });
+
+  it("needs --shots and a stamp that records the content hash and the shot hashes", () => {
+    const c = voicedCase("content-stamp");
+    const noShots = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath });
+    assert.ok(noShots.errors.some((e) => /verify needs --shots/.test(e)));
+
+    writeFreshShots(c.shotsDir, -60_000, c.plain);
+    const legacyStamp = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(legacyStamp.ok, false);
+    assert.ok(legacyStamp.errors.some((e) => /records no contentSha256/.test(e)));
+    assert.ok(legacyStamp.errors.some((e) => /records no shotSha256s map/.test(e)));
+  });
+
+  it("fails when a PNG changes after the stamp, even with the review's hash updated to match", () => {
+    const c = voicedCase("content-chain");
+    writeFileSync(join(c.shotsDir, "mid-focus.png"), Buffer.from("89504e470d0a1a0a-new"));
+    const review = JSON.parse(JSON.stringify(contentReview(c.plain, c.shas)));
+    review.shotSha256s["mid-focus.png"] = computeFileSha256(join(c.shotsDir, "mid-focus.png"));
+    writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => /The check-studio stamp does not bind "mid-focus\.png"/.test(e)));
+  });
+
+  it("refuses a shot name that leaves the shots folder", () => {
+    const c = voicedCase("content-traversal");
+    const review = contentReview(c.plain, { ...c.shas, "../review.json": "0".repeat(64) });
+    writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.ok(res.errors.some((e) => /Refusing shot name "\.\.\/review\.json"/.test(e)));
+    assert.equal(shotPath("/x/shots", "review/sheet-01.png"), "/x/shots/review/sheet-01.png");
+    for (const bad of ["../a.png", "/etc/passwd", "a/../../b", "a\\b", "", "./a.png", 7]) {
+      assert.equal(shotPath("/x/shots", bad), null, String(bad));
+    }
+  });
+
+  it("keeps the raw-hash checks for a review without contentSha256 (a voiced page then fails)", () => {
+    const c = voicedCase("content-legacy");
+    const review = contentReview(c.plain, c.shas);
+    delete review.contentSha256;
+    writeFileSync(c.reviewPath, JSON.stringify(review), "utf8");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => /Stale or mismatched htmlSha256/.test(e)));
+    assert.ok(res.errors.some((e) => /Stale screenshot/.test(e)));
+  });
+
+  it("records contentSha256 in the brief and judges a content stamp by it", () => {
+    const dir = join(TMP_ROOT, "content-brief");
+    mkdirSync(dir, { recursive: true });
+    const htmlPath = join(dir, "page.html");
+    const shotsDir = join(dir, "shots");
+    const plain = makePage(seamCfg(), null);
+    writeFreshShots(shotsDir, 4000, plain, { contentStamp: true });
+    writeFileSync(htmlPath, makePage(seamCfg(), pinVoice(seamCfg())), "utf8");
+    const brief = buildReviewBrief({ htmlPath, shotsDir });
+    assert.equal(brief.contentSha256, computeContentSha256(plain));
+    assert.equal(brief.schema.contentSha256, brief.contentSha256);
+    assert.ok(!brief.warnings.some((w) => /Stale or non-passing check-studio stamp/.test(w)));
+    assert.match(brief.text, /Content hash: [0-9a-f]{64}/);
   });
 });

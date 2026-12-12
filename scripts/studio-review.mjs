@@ -15,6 +15,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractStudioConfigFromHtml } from "./studio-voice.mjs";
+import { clipTextMismatches, computeContentSha256 } from "./lib/content-hash.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELF_SCRIPT = resolve(HERE, "studio-review.mjs");
@@ -125,6 +126,7 @@ export function buildReviewBrief({
   const htmlStr = htmlBuf.toString("utf8");
   const htmlStat = statSync(absHtml);
   const htmlSha256 = computeHtmlSha256(htmlBuf);
+  const contentSha256 = computeContentSha256(htmlBuf);
   const config = extractStudioConfigFromHtml(htmlStr);
   const sceneId = String(config.sceneId || "unknown");
   const title = String(config.title || sceneId);
@@ -153,7 +155,11 @@ export function buildReviewBrief({
     } else {
       try {
         const stamp = JSON.parse(readFileSync(stampPath, "utf8"));
-        if (stamp?.status !== "passed" || stamp?.htmlSha256 !== htmlSha256) {
+        const stampMatches =
+          typeof stamp?.contentSha256 === "string"
+            ? stamp.contentSha256 === contentSha256
+            : stamp?.htmlSha256 === htmlSha256;
+        if (stamp?.status !== "passed" || !stampMatches) {
           warnings.push(
             `Stale or non-passing check-studio stamp (${stampPath}). Re-run check-studio.mjs --shots ${absShotsDir} until it passes.`,
           );
@@ -174,6 +180,7 @@ export function buildReviewBrief({
     reviewer: "independent",
     round: reviewRound,
     htmlSha256,
+    contentSha256,
     modelSha256,
     shotSha256s,
     sceneId,
@@ -286,6 +293,7 @@ export function buildReviewBrief({
     `Round:        ${reviewRound} (max_rounds = ${MAX_REVIEW_ROUNDS})`,
     `HTML:         ${absHtml}`,
     `HTML SHA256:  ${htmlSha256}`,
+    `Content hash: ${contentSha256} (the page with STUDIO_CONFIG.voice set to null)`,
     `Model:        ${absModelPath ?? "(embedded simModel inside HTML)"}`,
     `Model SHA256: ${modelSha256 ?? "null"}`,
     `Shots Dir:    ${absShotsDir ?? "(not provided)"}`,
@@ -328,6 +336,7 @@ export function buildReviewBrief({
   return {
     htmlPath: absHtml,
     htmlSha256,
+    contentSha256,
     modelPath: absModelPath,
     modelSha256,
     shotSha256s,
@@ -398,6 +407,115 @@ function validateSection(name, section, errors, nitsOut) {
   }
 }
 
+const HEX64 = /^[0-9a-f]{64}$/;
+
+// The content-hash checks of a review that records contentSha256: the live page's content hash equals
+// the reviewed one, and every narration clip's caption is its step's reviewed narration. Returns the
+// live content hash, or null when it cannot be computed.
+function verifyContent(review, htmlBuf, errors) {
+  if (typeof review.contentSha256 !== "string" || !HEX64.test(review.contentSha256)) {
+    errors.push(`Invalid "contentSha256": expected 64 lowercase hex characters (got ${JSON.stringify(review.contentSha256)}).`);
+  }
+  let live = null;
+  try {
+    live = computeContentSha256(htmlBuf);
+  } catch (err) {
+    errors.push(`Cannot compute the page's content hash: ${err?.message ?? err}`);
+    return null;
+  }
+  if (review.contentSha256 !== live) {
+    errors.push(
+      `Stale or mismatched contentSha256: review has ${JSON.stringify(review.contentSha256)}, the live page's content hash is ${live}. The page changed outside its narration; re-run check-studio.mjs --shots and the verifiers.`,
+    );
+  }
+  try {
+    for (const m of clipTextMismatches(extractStudioConfigFromHtml(htmlBuf.toString("utf8")))) {
+      errors.push(`Narration caption differs from the reviewed narration: ${m}`);
+    }
+  } catch (err) {
+    errors.push(`Cannot read STUDIO_CONFIG to check the narration captions: ${err?.message ?? err}`);
+  }
+  return live;
+}
+
+// A shot name from review.json or a manifest, resolved inside the shots directory, or null. Names are
+// data from files a sandboxed build can write, so only plain relative names reach the file system.
+export function shotPath(absShots, name) {
+  if (typeof name !== "string" || !/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(name)) return null;
+  if (name.split("/").some((part) => part === "." || part === "..")) return null;
+  const full = resolve(absShots, name);
+  return full.startsWith(absShots + "/") ? full : null;
+}
+
+// The hash chain of a review that records contentSha256, which replaces the file-time tests (any
+// rebuild, the voice step included, makes the page newer than every PNG): the check-studio stamp's
+// content hash equals the review's, and for every shot the stamp's hash, the review's hash and the
+// live file's hash are the same.
+function verifyShotChain(review, shotsDir, errors) {
+  if (!shotsDir) {
+    errors.push(`verify needs --shots for a review that records contentSha256: the shots and the check-studio stamp bind it.`);
+    return;
+  }
+  const absShots = resolve(shotsDir);
+  const stampPath = join(absShots, CHECK_STAMP_FILE);
+  let stamp = null;
+  if (!existsSync(stampPath)) {
+    errors.push(`Missing check-studio pass stamp: ${stampPath}. Run check-studio.mjs --shots ${absShots} until it exits 0.`);
+  } else {
+    try {
+      stamp = JSON.parse(readFileSync(stampPath, "utf8"));
+    } catch (err) {
+      errors.push(`Invalid JSON in check-studio pass stamp ${stampPath}: ${err?.message ?? err}`);
+    }
+  }
+  const stampShots =
+    stamp?.shotSha256s && typeof stamp.shotSha256s === "object" && !Array.isArray(stamp.shotSha256s)
+      ? stamp.shotSha256s
+      : null;
+  if (stamp) {
+    if (stamp.status !== "passed") {
+      errors.push(`check-studio stamp ${stampPath} did not pass (status=${JSON.stringify(stamp.status)}). Fix check-studio failures first.`);
+    }
+    if (typeof stamp.contentSha256 !== "string") {
+      errors.push(
+        `The check-studio stamp ${stampPath} records no contentSha256, so it cannot bind a content-hash review. Re-run check-studio.mjs --shots with a version that writes it.`,
+      );
+    } else if (stamp.contentSha256 !== review.contentSha256) {
+      errors.push(
+        `Stale check-studio pass stamp: stamp content hash ${JSON.stringify(stamp.contentSha256)}, review content hash ${JSON.stringify(review.contentSha256)}. Re-run check-studio.mjs --shots.`,
+      );
+    }
+    if (!stampShots) errors.push(`The check-studio stamp ${stampPath} records no shotSha256s map.`);
+  }
+
+  const recorded =
+    review.shotSha256s && typeof review.shotSha256s === "object" && !Array.isArray(review.shotSha256s)
+      ? review.shotSha256s
+      : null;
+  if (!recorded) {
+    errors.push(`Missing or invalid "shotSha256s" map in review JSON. Re-run studio-review.mjs brief with --shots.`);
+  }
+  const names = new Set([...EXPECTED_SHOTS, ...Object.keys(recorded || {})]);
+  for (const name of names) {
+    const full = shotPath(absShots, name);
+    if (!full) {
+      errors.push(`Refusing shot name ${JSON.stringify(name)}: not a plain relative path inside ${absShots}.`);
+      continue;
+    }
+    if (!existsSync(full)) {
+      errors.push(`Missing screenshot during verify: ${full}`);
+      continue;
+    }
+    const live = computeFileSha256(full);
+    if (recorded && recorded[name] !== live) {
+      errors.push(`Mismatched shotSha256s["${name}"]: review has ${JSON.stringify(recorded[name])}, live PNG is ${live}.`);
+    }
+    if (stampShots && stampShots[name] !== live) {
+      errors.push(`The check-studio stamp does not bind "${name}": stamp has ${JSON.stringify(stampShots[name])}, live PNG is ${live}.`);
+    }
+  }
+}
+
 /**
  * Verify an independent review JSON against the live Studio HTML file (and optional model + shots).
  *
@@ -429,7 +547,8 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
   const htmlBuf = readFileSync(absHtml);
   const htmlStat = statSync(absHtml);
   const liveHtmlSha256 = computeHtmlSha256(htmlBuf);
-  const shortSha = liveHtmlSha256.slice(0, 12);
+  let shortSha = liveHtmlSha256.slice(0, 12);
+  let hashLabel = "sha256";
 
   let htmlSceneId = null;
   try {
@@ -516,7 +635,16 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
     }
   }
 
-  if (typeof review.htmlSha256 !== "string" || review.htmlSha256 !== liveHtmlSha256) {
+  // A review that records contentSha256 is judged by the content hash (the page with its narration
+  // set to null), so the page may be voiced after review. One without it keeps the raw-hash checks.
+  const byContent = review.contentSha256 !== undefined;
+  if (byContent) {
+    const live = verifyContent(review, htmlBuf, errors);
+    if (live) {
+      shortSha = live.slice(0, 12);
+      hashLabel = "content sha256";
+    }
+  } else if (typeof review.htmlSha256 !== "string" || review.htmlSha256 !== liveHtmlSha256) {
     errors.push(
       `Stale or mismatched htmlSha256: review has ${JSON.stringify(review.htmlSha256)}, live HTML is ${liveHtmlSha256}. Re-run check-studio.mjs --shots and fresh-context verifiers after edits.`,
     );
@@ -536,7 +664,9 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
     }
   }
 
-  if (shotsDir) {
+  if (byContent) {
+    verifyShotChain(review, shotsDir, errors);
+  } else if (shotsDir) {
     const absShots = resolve(shotsDir);
     const stampPath = join(absShots, CHECK_STAMP_FILE);
     if (!existsSync(stampPath)) {
@@ -614,6 +744,7 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
     sceneId,
     htmlSha256: liveHtmlSha256,
     shortSha,
+    hashLabel,
     errors,
     warnings,
     nits,
@@ -703,7 +834,7 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `studio-review: passed (${res.sceneId}, conceptual: pass, visual: pass, sha256: ${res.shortSha})`,
+      `studio-review: passed (${res.sceneId}, conceptual: pass, visual: pass, ${res.hashLabel ?? "sha256"}: ${res.shortSha})`,
     );
     for (const warn of res.warnings) {
       console.warn(`studio-review: warning: ${warn}`);

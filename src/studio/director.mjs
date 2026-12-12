@@ -733,10 +733,22 @@ function directorRuntime(CONFIG, externalSimModel) {
 
   // The narration card has three states: "collapsed" (one row), "expanded" (the whole text) and
   // "failed" (a clip that did not start, with the error name). Desktop styles key on data-collapsed.
+  // The narration as a caption: a `[shown|spoken]` marker keeps its shown half and `{X}` keeps X,
+  // exactly as studio-voice's normalizeDisplayText writes a clip's text. So a page without voice
+  // shows the captions a voiced page shows, and reviewers read what learners read. (Inside the
+  // runtime, because the runtime is serialized with toString() and can import nothing.)
+  function displayText(raw) {
+    return String(raw ?? "")
+      .replace(/\[([^\]|]+)\|[^\]]+\]/g, "$1")
+      .replace(/\{([^}]+)\}/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function updateSubtitle() {
     const step = STEPS[state.step];
     const clip = getVoiceClip(state.step, state.variant);
-    const text = (clip && clip.text) || step?.narration || step?.title || "";
+    const text = (clip && clip.text) || displayText(step?.narration) || step?.title || "";
     const failed = state.narration.status === "failed";
     if (subtitleTextEl) subtitleTextEl.textContent = text;
     if (narrationMsgEl) {
