@@ -18,6 +18,8 @@ import {
   readReviewManifest,
   shotPath,
   verifyReviewFile,
+  expectedShots,
+  themeGuidance,
 } from "./studio-review.mjs";
 import {
   clipTextMismatches,
@@ -26,6 +28,7 @@ import {
   topLevelEntries,
 } from "./lib/content-hash.mjs";
 import { normalizeDisplayText } from "./studio-voice.mjs";
+import { frameShots } from "./lib/studio-config.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
@@ -1207,5 +1210,131 @@ describe("review shots in the brief and in verify (manifest)", () => {
   it("adds phone tiles to the coverage only for a phone-view page", () => {
     const phone = [...expectedReviewTiles({ ...seamCfg(), phoneView: true })].filter((k) => k.startsWith("393x852"));
     assert.equal(phone.length, 6);
+  });
+});
+
+
+// ---- A page theme with one scheme (dark) ---------------------------------------------------------------------------
+
+const DARK_THEME_CFG = { name: "t-dark", label: "Test dark", schemes: ["dark"], defaultScheme: "dark", sha256: "a".repeat(64) };
+const DARK_ENGINE = {
+  bg: "#202124",
+  cardFill: { clayLight: "#2a2a2e", clayMid: "#333338", clayDark: "#3d3d42", graphite: "#4a4a50" },
+  accents: { orange: "#33cc88", cobalt: "#5599ee", ember: "#ee6655", teal: "#aa88ff", gold: "#eeaa22" },
+};
+
+function themedCfg() {
+  return { ...seamCfg(), theme: { ...DARK_THEME_CFG } };
+}
+
+function makeThemedPage(cfg, { engineC = true } = {}) {
+  const global = JSON.stringify({ schemes: ["dark"], engineC: { light: DARK_ENGINE, dark: DARK_ENGINE } });
+  return `<!doctype html>
+<html data-theme="dark">
+<body>
+<script>globalThis.STUDIO_THEME = ${global};</script>
+<script>
+${engineC ? "globalThis.__STUDIO_ENGINE_PALETTE = null;" : ""}
+function simModel(p) { return { ...p }; }
+const STUDIO_CONFIG = ${JSON.stringify({ ...cfg, voice: null })};
+(function () {})(STUDIO_CONFIG);
+</script>
+</body>
+</html>
+`;
+}
+
+/** What check-studio writes for a one-scheme dark page: dark frames, dark tiles only, one sheet, a manifest. */
+function writeThemedShots(shotsDir, html, cfg, { manifest = true } = {}) {
+  mkdirSync(join(shotsDir, "review"), { recursive: true });
+  const png = (label) => Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(label)]);
+  const shas = {};
+  for (const { name } of frameShots(cfg)) {
+    writeFileSync(join(shotsDir, name), png(name));
+    shas[name] = computeHtmlSha256(png(name));
+  }
+  const variants = cfg.variants.map((v) => v.name);
+  const tiles = [];
+  variants.forEach((variant, vi) => cfg.steps.forEach((_, k) => tiles.push({ file: `review/step${k}-v${vi}-dark.png`, step: k, variant, variantIndex: vi, theme: "dark", viewport: "1280x800" })));
+  for (const t of tiles) {
+    writeFileSync(join(shotsDir, t.file), png(t.file));
+    t.sha256 = shas[t.file] = computeHtmlSha256(png(t.file));
+  }
+  const sheets = [0, 1].map((n) => {
+    const file = `review/sheet-0${n + 1}.png`;
+    writeFileSync(join(shotsDir, file), png(file));
+    shas[file] = computeHtmlSha256(png(file));
+    const members = tiles.slice(n * 4, n * 4 + 4);
+    members.forEach((t, cell) => Object.assign(t, { sheet: file, cell }));
+    return { file, viewport: "1280x800", cols: 2, rows: 2, sha256: shas[file], tiles: members.map((t) => t.file) };
+  });
+  let manifestSha256 = null;
+  if (manifest) {
+    const text = JSON.stringify({ schema_version: 1, viewport: "1280x800", phone_viewport: null, schemes: ["dark"], defaultScheme: "dark", tiles, sheets }, null, 2) + "\n";
+    writeFileSync(join(shotsDir, REVIEW_MANIFEST), text);
+    manifestSha256 = computeHtmlSha256(text);
+  }
+  writeFileSync(join(shotsDir, CHECK_STAMP_FILE), JSON.stringify({ status: "passed", htmlSha256: computeHtmlSha256(html),
+    contentSha256: computeContentSha256(html), shotSha256s: { ...shas }, ...(manifestSha256 ? { manifestSha256 } : {}) }));
+  return { shas, manifestSha256 };
+}
+
+describe("a page theme with one scheme: shots, tiles and the brief", () => {
+  function themedCase(name, opts = {}) {
+    const dir = join(TMP_ROOT, name);
+    mkdirSync(dir, { recursive: true });
+    const cfg = themedCfg();
+    const html = makeThemedPage(cfg, opts);
+    const htmlPath = join(dir, "page.html");
+    const shotsDir = join(dir, "shots");
+    const reviewPath = join(dir, "review.json");
+    writeFileSync(htmlPath, html);
+    const { shas, manifestSha256 } = writeThemedShots(shotsDir, html, cfg, opts);
+    writeFileSync(reviewPath, JSON.stringify(contentReview(html, shas, manifestSha256 ? { manifestSha256 } : {})));
+    return { cfg, html, htmlPath, shotsDir, reviewPath };
+  }
+
+  it("expects the frames named by the scheme they show, and today's four without a theme", () => {
+    assert.deepEqual(expectedShots(themedCfg()), ["step0-dark.png", "mid-focus.png", "final-step.png"]);
+    assert.deepEqual(expectedShots(seamCfg()), [...EXPECTED_SHOTS]);
+    const keys = [...expectedReviewTiles(themedCfg())];
+    assert.ok(keys.every((k) => k.split("|")[1] === "dark"), keys.join(" "));
+    assert.equal(keys.length, 6);
+  });
+
+  it("verifies a one-scheme dark set with no step0-light.png", () => {
+    const c = themedCase("theme-verify");
+    const res = verifyReviewFile({ htmlPath: c.htmlPath, reviewPath: c.reviewPath, shotsDir: c.shotsDir });
+    assert.deepEqual(res.errors, []);
+  });
+
+  it("gives the facts verifier every dark sheet, and the pictures verifier the theme's tokens", () => {
+    const c = themedCase("theme-brief");
+    const brief = buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir });
+    const text = JSON.stringify(brief);
+    assert.ok(text.includes("dark theme; each tile captioned"), "the V1 header names the default scheme");
+    for (const n of ["01", "02"]) assert.ok(text.includes(`review/sheet-${n}.png`), `sheet ${n} is in the brief`);
+    const v1 = text.slice(text.indexOf("Contact sheets of every step"), text.indexOf("Contact sheets of every step") + 600);
+    assert.ok(v1.includes("sheet-01.png") && v1.includes("sheet-02.png"), "Verifier 1's list is not empty");
+    assert.ok(text.includes("orange = #33cc88") && text.includes("teal = #aa88ff"));
+    assert.ok(text.includes("Theme: Test dark"));
+    assert.ok(!text.includes("#111317"));
+    assert.ok(text.includes("This theme has one scheme (dark); every shot shows it, and each file is named by it."));
+    assert.ok(text.includes("4. Clean figure-ground contrast and crisp legibility in the declared scheme (dark)."));
+  });
+
+  it("names step0-dark.png when there is no manifest", () => {
+    const c = themedCase("theme-no-manifest", { manifest: false });
+    const text = JSON.stringify(buildReviewBrief({ htmlPath: c.htmlPath, shotsDir: c.shotsDir }));
+    assert.ok(text.includes("Visual fidelity screenshot (step0-dark.png)"), text.slice(0, 400));
+    assert.ok(!text.includes("step0-light.png"));
+  });
+
+  it("keeps Engine A's drawing guidance for a page with no engine palette, and the stock text without a theme", () => {
+    const a = themeGuidance(themedCfg(), makeThemedPage(themedCfg(), { engineC: false }));
+    const joined = a.themeLines.join("\n");
+    assert.ok(joined.includes("the 3D drawing keeps its built-in look"));
+    assert.ok(!joined.includes("orange = "), "no drawing tokens for a drawing the theme does not reach");
+    assert.deepEqual(themeGuidance(seamCfg(), makePage(seamCfg())), { themeLines: null, oneScheme: null });
   });
 });

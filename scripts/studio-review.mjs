@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractStudioConfigFromHtml } from "./studio-voice.mjs";
 import { clipTextMismatches, computeContentSha256 } from "./lib/content-hash.mjs";
+import { frameShots, pageSchemes, readStudioTheme } from "./lib/studio-config.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SELF_SCRIPT = resolve(HERE, "studio-review.mjs");
@@ -24,12 +25,27 @@ const SELF_SCRIPT = resolve(HERE, "studio-review.mjs");
 export const MAX_REVIEW_ROUNDS = 2;
 export const CHECK_STAMP_FILE = ".studio-check.json";
 
+// The gate's four frames for a page without a theme. A themed page's frames are named by the schemes it shows:
+// expectedShots(config).
 export const EXPECTED_SHOTS = Object.freeze([
   "step0-light.png",
   "step0-dark.png",
   "mid-focus.png",
   "final-step.png",
 ]);
+
+/** The gate's frames for this page, each named by the scheme it shows (check-studio.mjs writes the same names). */
+export function expectedShots(config) {
+  return frameShots(config).map((s) => s.name);
+}
+
+function configOf(htmlBuf) {
+  try {
+    return extractStudioConfigFromHtml(htmlBuf.toString("utf8"));
+  } catch {
+    return null;
+  }
+}
 
 // Written by check-studio.mjs --review-shots: every step of every variant, as tiles and contact sheets.
 export const REVIEW_MANIFEST = "review/manifest.json";
@@ -85,10 +101,12 @@ export function readReviewManifest(absShots) {
 
 /**
  * The review tiles a page needs, as "viewport|theme|variant|step" keys: every step of every variant
- * in light theme, step 0 and the last step of every variant in dark theme, and with phoneView every
- * step of every variant on the phone. A page without variants has one variant named "default".
+ * in the page's default scheme, step 0 and the last step of every variant in each other scheme it
+ * shows, and with phoneView every step of every variant on the phone, in the default scheme. A page
+ * without a theme shows light then dark. A page without variants has one variant named "default".
  */
 export function expectedReviewTiles(config) {
+  const { schemes, defaultScheme } = pageSchemes(config);
   const steps = Array.isArray(config?.steps) ? config.steps.length : 0;
   const names = Array.isArray(config?.variants) && config.variants.length
     ? config.variants.map((v) => String(v?.name ?? ""))
@@ -96,9 +114,11 @@ export function expectedReviewTiles(config) {
   const keys = new Set();
   const last = Math.max(0, steps - 1);
   for (const v of names) {
-    for (let k = 0; k < steps; k++) keys.add(`${REVIEW_VIEWPORT}|light|${v}|${k}`);
-    for (const k of last > 0 ? [0, last] : steps ? [0] : []) keys.add(`${REVIEW_VIEWPORT}|dark|${v}|${k}`);
-    if (config?.phoneView === true) for (let k = 0; k < steps; k++) keys.add(`${REVIEW_PHONE_VIEWPORT}|light|${v}|${k}`);
+    for (let k = 0; k < steps; k++) keys.add(`${REVIEW_VIEWPORT}|${defaultScheme}|${v}|${k}`);
+    for (const scheme of schemes.filter((s) => s !== defaultScheme)) {
+      for (const k of last > 0 ? [0, last] : steps ? [0] : []) keys.add(`${REVIEW_VIEWPORT}|${scheme}|${v}|${k}`);
+    }
+    if (config?.phoneView === true) for (let k = 0; k < steps; k++) keys.add(`${REVIEW_PHONE_VIEWPORT}|${defaultScheme}|${v}|${k}`);
   }
   return keys;
 }
@@ -120,14 +140,14 @@ export function reviewCoverageErrors(manifest, config) {
 // The shots a review covers: today's four frames, plus every tile and sheet when a manifest exists.
 // With a manifest, freshness is judged by hashes (the stamp's for the frames, the manifest's for the
 // tiles and sheets) instead of file times, which every rebuild changes.
-function inspectShots(shotsDir, htmlMtimeMs, { manifest = null, stamp = null } = {}) {
+function inspectShots(shotsDir, htmlMtimeMs, { manifest = null, stamp = null, config = null } = {}) {
   const results = [];
   const warnings = [];
   const shotSha256s = {};
   const absDir = shotsDir ? resolve(shotsDir) : null;
   const names = manifest
-    ? [...EXPECTED_SHOTS, ...manifest.tiles.map((t) => t.file), ...manifest.sheets.map((t) => t.file)]
-    : [...EXPECTED_SHOTS];
+    ? [...expectedShots(config), ...manifest.tiles.map((t) => t.file), ...manifest.sheets.map((t) => t.file)]
+    : [...expectedShots(config)];
   const recorded = manifest
     ? {
         ...(stamp?.shotSha256s && typeof stamp.shotSha256s === "object" ? stamp.shotSha256s : {}),
@@ -163,6 +183,43 @@ function inspectShots(shotsDir, htmlMtimeMs, { manifest = null, stamp = null } =
   }
 
   return { shots: results, shotSha256s, warnings };
+}
+
+const ACCENT_SLOTS = ["orange", "cobalt", "ember", "teal", "gold"];
+const TONES = ["clayLight", "clayMid", "clayDark", "graphite"];
+
+/**
+ * The pictures verifier's token guidance for a themed page (null for a page without a theme, which keeps the stock
+ * text): the theme's label, and for each scheme it shows the ground, the four structure tones and the five accents by
+ * slot. A page whose drawing has no engine palette (an Engine A page) keeps its drawing's built-in look, so only the
+ * player's theme is named.
+ */
+export function themeGuidance(config, html) {
+  const t = config?.theme;
+  if (!t || typeof t !== "object") return { themeLines: null, oneScheme: null };
+  const { schemes } = pageSchemes(config);
+  const oneScheme = schemes.length === 1 ? schemes[0] : null;
+  const global = readStudioTheme(html);
+  const drawingThemed = typeof html === "string" && html.includes("__STUDIO_ENGINE_PALETTE");
+  const label = typeof t.label === "string" ? t.label : String(t.name ?? "");
+  const lines = ["Studio Design Token Guidance (this lesson uses a page theme; do NOT flag its tokens as defects):"];
+  lines.push(`  - Theme: ${label}. The palette check already scanned the rendered colours; judge layout, legibility and contrast.`);
+  for (const scheme of schemes) {
+    const pal = global?.engineC?.[scheme];
+    if (!pal) continue;
+    if (drawingThemed) {
+      const tones = TONES.map((k) => `${k} ${pal.cardFill?.[k]}`).join(", ");
+      const accents = ACCENT_SLOTS.map((k) => `${k} = ${pal.accents?.[k]}`).join(", ");
+      lines.push(`  - ${scheme}: ground ${pal.bg}; structure tones ${tones}; accents (slots, not hues) ${accents}.`);
+    } else {
+      lines.push(`  - ${scheme}: the player chrome uses the theme (ground ${pal.bg}).`);
+    }
+  }
+  if (!drawingThemed) {
+    lines.push("  - Engine A (3D Physical CAD): the 3D drawing keeps its built-in look (matte-clay cutaway solids with thin architectural contour edges); only the player chrome is themed. Do not hold the drawing to the theme's tones.");
+  }
+  if (oneScheme) lines.push(`  - This theme has one scheme (${oneScheme}); every shot shows it, and each file is named by it.`);
+  return { themeLines: lines, oneScheme };
 }
 
 function summarizeSteps(config) {
@@ -246,7 +303,7 @@ export function buildReviewBrief({
     }
   }
   const manifest = manifestInfo?.manifest ?? null;
-  const { shots, shotSha256s, warnings } = inspectShots(absShotsDir, htmlStat.mtimeMs, { manifest, stamp });
+  const { shots, shotSha256s, warnings } = inspectShots(absShotsDir, htmlStat.mtimeMs, { manifest, stamp, config });
   if (manifestError) warnings.push(`Unusable review shots: ${manifestError}. Re-run check-studio.mjs --shots --review-shots.`);
   if (manifestInfo) {
     if (stamp?.manifestSha256 !== manifestInfo.sha256) {
@@ -351,16 +408,21 @@ export function buildReviewBrief({
 
   const tilesByFile = new Map((manifest?.tiles ?? []).map((t) => [t.file, t]));
   const sheetPath = (sheet) => (absShotsDir ? join(absShotsDir, sheet.file) : sheet.file);
-  const lightSheets = (manifest?.sheets ?? []).filter(
-    (sh) => sh.viewport === REVIEW_VIEWPORT && sh.tiles.every((f) => tilesByFile.get(f)?.theme === "light"),
+  // The facts verifier reads every step in the page's default scheme: the desktop sheets whose every tile was shot in
+  // it (light for a manifest written before themes).
+  const factsScheme = typeof manifest?.defaultScheme === "string" ? manifest.defaultScheme : "light";
+  const defaultSheets = (manifest?.sheets ?? []).filter(
+    (sh) => sh.viewport === REVIEW_VIEWPORT && sh.tiles.every((f) => tilesByFile.get(f)?.theme === factsScheme),
   );
+  const firstFrame = `step0-${pageSchemes(config).defaultScheme}.png`;
+  const { themeLines, oneScheme } = themeGuidance(config, htmlStr);
   const v1VisualShots = manifest
     ? [
-        `  - Contact sheets of every step in every variant (light theme; each tile captioned "step · variant · theme"):`,
-        ...lightSheets.map((sh) => `      ${sheetPath(sh)}`),
+        `  - Contact sheets of every step in every variant (${factsScheme} theme; each tile captioned "step · variant · theme"):`,
+        ...defaultSheets.map((sh) => `      ${sheetPath(sh)}`),
       ]
     : shots
-        .filter((s) => s.path && (s.name === "step0-light.png" || s.name === "mid-focus.png"))
+        .filter((s) => s.path && (s.name === firstFrame || s.name === "mid-focus.png"))
         .map((s) => `  - Visual fidelity screenshot (${s.name}): ${s.path}`);
   const v1References = [
     ...(absModelTable
@@ -432,19 +494,23 @@ export function buildReviewBrief({
         ]
       : ["Screenshots to inspect:", ...shots.map((s) => `  - ${s.path ?? s.name}`)]),
     "",
-    "Studio Design Token Guidance (do NOT flag intentional tokens as defects):",
-    "  - Engine A (3D Physical CAD): matte-clay cutaway solids with thin architectural contour edges, warm studio light paper / obsidian dark backdrop.",
-    "  - Engine C (2D Tactile Conceptual): Braun/Rams hardware instrument aesthetic. In dark mode (" +
-      (manifest ? "the dark-theme tiles" : "`step0-dark.png`") +
-      "), light-faithful matte-ivory ceramic tiles on `#111317` dark obsidian is an INTENTIONAL high-contrast design token from studio-engines.md — do NOT flag matte-ivory tiles on dark obsidian as a dark-mode defect.",
+    ...(themeLines ?? [
+      "Studio Design Token Guidance (do NOT flag intentional tokens as defects):",
+      "  - Engine A (3D Physical CAD): matte-clay cutaway solids with thin architectural contour edges, warm studio light paper / obsidian dark backdrop.",
+      "  - Engine C (2D Tactile Conceptual): Braun/Rams hardware instrument aesthetic. In dark mode (" +
+        (manifest ? "the dark-theme tiles" : "`step0-dark.png`") +
+        "), light-faithful matte-ivory ceramic tiles on `#111317` dark obsidian is an INTENTIONAL high-contrast design token from studio-engines.md — do NOT flag matte-ivory tiles on dark obsidian as a dark-mode defect.",
+    ]),
     "",
     "Checklist:",
     "  1. Correct studio medium: 3D matte-clay CAD cutaway for physical objects (Engine A); Braun/Rams tactile instrument for conceptual topics (Engine C).",
     "  2. Recognizable, physically plausible silhouette & proportions: zero floating/disconnected parts, zero implausible or broken CAD joints, and zero clipping behind the subtitle, bottom dock, or floating challenge card.",
     "  3. Zero overlapping labels, leader lines, threads, or callouts (hard max 2 callouts per step).",
-    manifest
-      ? "  4. Clean figure-ground contrast and crisp legibility in BOTH the light and the dark tiles."
-      : "  4. Clean figure-ground contrast and crisp legibility in BOTH light (step0-light.png) and dark (step0-dark.png) modes.",
+    oneScheme
+      ? `  4. Clean figure-ground contrast and crisp legibility in the declared scheme (${oneScheme}).`
+      : manifest
+        ? "  4. Clean figure-ground contrast and crisp legibility in BOTH the light and the dark tiles."
+        : "  4. Clean figure-ground contrast and crisp legibility in BOTH light (step0-light.png) and dark (step0-dark.png) modes.",
     "  5. Every lane, arrow, thread and leader starts and ends on the element it connects (its edge or anchor dot), not on a label or in empty space; one that stops short or overshoots is a blocker.",
     "",
     "Return JSON ONLY for the `visual` section:",
@@ -694,7 +760,7 @@ function verifyShotChain(review, shotsDir, errors, config) {
     }
   }
 
-  const names = new Set([...EXPECTED_SHOTS, ...manifestFiles, ...Object.keys(recorded || {})]);
+  const names = new Set([...expectedShots(config), ...manifestFiles, ...Object.keys(recorded || {})]);
   for (const name of names) {
     const full = shotPath(absShots, name);
     if (!full) {
@@ -910,7 +976,7 @@ export function verifyReviewFile(htmlPathOrOpts, reviewPathArg, extraOpts = {}) 
       );
     }
 
-    const shotNames = new Set([...EXPECTED_SHOTS, ...Object.keys(recordedShots || {})]);
+    const shotNames = new Set([...expectedShots(configOf(htmlBuf)), ...Object.keys(recordedShots || {})]);
     for (const name of shotNames) {
       const fullPath = shotPath(absShots, name);
       if (!fullPath) {

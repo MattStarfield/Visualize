@@ -498,3 +498,56 @@ describe("check-studio — review shots and contact sheets", () => {
     }
   });
 });
+
+
+// ---- Page themes: shots named by the scheme they show ------------------------------------------------------------
+
+import { frameShots, pageSchemes, readStudioTheme } from "./lib/studio-config.mjs";
+import { themeToggleChecks } from "./check-studio.mjs";
+
+const darkCfg = (steps = 4) => ({
+  steps: Array.from({ length: steps }, (_, k) => ({ step: k })),
+  theme: { name: "t", label: "T", schemes: ["dark"], defaultScheme: "dark", sha256: "a".repeat(64) },
+});
+
+it("a page's schemes: its theme's, or light then dark without one", () => {
+  assert.deepEqual(pageSchemes({}), { schemes: ["light", "dark"], defaultScheme: "light" });
+  assert.deepEqual(pageSchemes(darkCfg()), { schemes: ["dark"], defaultScheme: "dark" });
+  assert.deepEqual(pageSchemes({ theme: { schemes: ["light", "dark"], defaultScheme: "dark" } }), { schemes: ["light", "dark"], defaultScheme: "dark" });
+  assert.deepEqual(pageSchemes({ theme: { schemes: ["blue"] } }), { schemes: ["light", "dark"], defaultScheme: "light" });
+});
+
+it("the gate's frames are named by the scheme they show", () => {
+  const names = (cfg, o) => frameShots(cfg, o).map((s) => `${s.name}:${s.theme}`);
+  assert.deepEqual(names(darkCfg()), ["step0-dark.png:dark", "mid-focus.png:dark", "final-step.png:dark"]);
+  assert.deepEqual(names({ steps: darkCfg().steps }),
+    ["step0-light.png:light", "step0-dark.png:dark", "mid-focus.png:light", "final-step.png:light"]);
+  assert.deepEqual(names(darkCfg(2), { allSteps: true }).slice(3), ["step0-dark.png:dark", "step1-dark.png:dark"]);
+  assert.ok(!names(darkCfg(), { allSteps: true }).some((n) => n.includes("light")));
+  assert.deepEqual(names({ steps: darkCfg(2).steps }, { allSteps: true }).slice(4), ["step0-light.png:light", "step1-light.png:light"]);
+  assert.equal(frameShots(darkCfg(), { prefix: "phone-393x852-" })[0].name, "phone-393x852-step0-dark.png");
+});
+
+it("a one-scheme page's review tiles are all in its scheme, phone tiles included", () => {
+  const plan = reviewTilePlan({ stepCount: 3, variantNames: ["a"], phoneView: true, schemes: ["dark"], defaultScheme: "dark" });
+  assert.deepEqual(plan.desktop.map((t) => t.file), ["review/step0-v0-dark.png", "review/step1-v0-dark.png", "review/step2-v0-dark.png"]);
+  assert.ok([...plan.desktop, ...plan.phone].every((t) => t.theme === "dark"));
+  assert.deepEqual(plan.phone.map((t) => t.file), ["review/phone-step0-v0.png", "review/phone-step1-v0.png", "review/phone-step2-v0.png"]);
+  const stock = reviewTilePlan({ stepCount: 3, variantNames: ["a"], phoneView: true });
+  assert.deepEqual(stock.desktop.map((t) => `${t.file}:${t.theme}`), ["review/step0-v0-light.png:light", "review/step1-v0-light.png:light",
+    "review/step2-v0-light.png:light", "review/step0-v0-dark.png:dark", "review/step2-v0-dark.png:dark"]);
+  assert.ok(stock.phone.every((t) => t.theme === "light"));
+});
+
+it("readStudioTheme reads a themed page's global, and null without one", () => {
+  const g = { schemes: ["dark"], engineC: { light: { bg: "#000000" }, dark: { bg: "#000000" } } };
+  const html = `<body>\n<script>globalThis.STUDIO_THEME = ${JSON.stringify(g)};</script>\n<script>\nconst STUDIO_CONFIG = {};\n</script>`;
+  assert.deepEqual(readStudioTheme(html), g);
+  assert.equal(readStudioTheme("<script>\nconst STUDIO_CONFIG = {};\n</script>"), null);
+  assert.equal(readStudioTheme("<script>globalThis.STUDIO_THEME = {bad;</script>\n"), null);
+});
+
+it("the toggle check asks a one-scheme page for the other scheme and expects its own", () => {
+  assert.deepEqual(themeToggleChecks({}), [["dark", "dark"], ["light", "light"]]);
+  assert.deepEqual(themeToggleChecks(darkCfg()), [["dark", "dark"], ["light", "dark"]]);
+});

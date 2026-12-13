@@ -26,7 +26,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
-import { readStudioConfig } from "./lib/studio-config.mjs";
+import { frameShots, pageSchemes, readStudioConfig } from "./lib/studio-config.mjs";
 import { computeContentSha256 } from "./lib/content-hash.mjs";
 import { renderSheet, sheetLayout } from "./lib/contact-sheet.mjs";
 import { auditChallenges, auditNumbers, headerNumbers, modelConstants, modelTable } from "./lib/narration-audit.mjs";
@@ -623,13 +623,26 @@ function snapMid(min, max, step) {
   return Math.min(max, Math.max(min, Number(snapped.toFixed(6))));
 }
 
-async function restoreInitialState(page, defaultVariant) {
-  await page.evaluate((vName) => {
+/**
+ * The theme toggle check's [asked, expected] pairs: dark then light for a page that shows both (every page without a
+ * theme), and for a one-scheme page its scheme, then the other one, which must leave the page in its scheme.
+ */
+export function themeToggleChecks(config) {
+  const { schemes } = pageSchemes(config);
+  if (schemes.length === 2) return [["dark", "dark"], ["light", "light"]];
+  const only = schemes[0];
+  return [[only, only], [only === "dark" ? "light" : "dark", only]];
+}
+
+// The page's opening state: controls closed, the default variant, its default scheme (light for a page without a
+// theme), step 0.
+async function restoreInitialState(page, defaultVariant, scheme = "light") {
+  await page.evaluate((vName, s) => {
     window.__studio.toggleControls?.(false);
     if (vName) window.__studio.setVariant(vName);
-    window.__studio.setTheme("light");
+    window.__studio.setTheme(s);
     window.__studio.seekStep(0);
-  }, defaultVariant);
+  }, defaultVariant, scheme);
   await settleFrames(page, 4);
 }
 
@@ -1088,29 +1101,34 @@ export const REVIEW_DIR = "review";
 export const REVIEW_VIEWPORT = Object.freeze({ label: "1280x800", width: 1280, height: 800 });
 export const REVIEW_PHONE_VIEWPORT = Object.freeze({ label: "393x852", width: 393, height: 852, phone: true });
 
-// The review tiles in sheet order: light tiles by variant then step, then dark tiles (step 0 and the
-// last step of each variant), then phone tiles by variant then step. A page without variants counts
-// as one variant named "default". File names use the variant's index, because names are free text.
-export function reviewTilePlan({ stepCount, variantNames, phoneView }) {
+// The review tiles in sheet order: tiles in the page's default scheme by variant then step, then tiles in
+// each other scheme the page shows (step 0 and the last step of each variant), then phone tiles by
+// variant then step, in the default scheme. Each tile is named and recorded by the scheme it shows; a
+// page without a theme shows light then dark, as before. A page without variants counts as one variant
+// named "default". File names use the variant's index, because names are free text.
+export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = ["light", "dark"], defaultScheme = "light" }) {
   const variants = variantNames.length ? variantNames : ["default"];
   const last = Math.max(0, stepCount - 1);
-  const light = [];
-  const dark = [];
+  const others = schemes.filter((s) => s !== defaultScheme);
+  const primary = [];
+  const second = [];
   const phone = [];
   variants.forEach((variant, vi) => {
     for (let k = 0; k < stepCount; k++) {
-      light.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-light.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: REVIEW_VIEWPORT.label });
+      primary.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-${defaultScheme}.png`, step: k, variant, variantIndex: vi, theme: defaultScheme, viewport: REVIEW_VIEWPORT.label });
     }
-    for (const k of last > 0 ? [0, last] : [0]) {
-      dark.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-dark.png`, step: k, variant, variantIndex: vi, theme: "dark", viewport: REVIEW_VIEWPORT.label });
+    for (const scheme of others) {
+      for (const k of last > 0 ? [0, last] : [0]) {
+        second.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-${scheme}.png`, step: k, variant, variantIndex: vi, theme: scheme, viewport: REVIEW_VIEWPORT.label });
+      }
     }
     if (phoneView) {
       for (let k = 0; k < stepCount; k++) {
-        phone.push({ file: `${REVIEW_DIR}/phone-step${k}-v${vi}.png`, step: k, variant, variantIndex: vi, theme: "light", viewport: REVIEW_PHONE_VIEWPORT.label });
+        phone.push({ file: `${REVIEW_DIR}/phone-step${k}-v${vi}.png`, step: k, variant, variantIndex: vi, theme: defaultScheme, viewport: REVIEW_PHONE_VIEWPORT.label });
       }
     }
   });
-  return { desktop: [...light, ...dark], phone };
+  return { desktop: [...primary, ...second], phone };
 }
 
 // Captures the review tiles, each variant on a freshly loaded page (the player keeps a solved
@@ -1129,7 +1147,8 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
     .map((v) => String(v?.name ?? ""))
     .filter(Boolean);
   const phoneView = parsedConfig?.phoneView === true;
-  const plan = reviewTilePlan({ stepCount, variantNames, phoneView });
+  const { schemes, defaultScheme } = pageSchemes(parsedConfig);
+  const plan = reviewTilePlan({ stepCount, variantNames, phoneView, schemes, defaultScheme });
 
   async function shootVariant(vp, vi, tiles) {
     const page = await browser.newPage();
@@ -1229,6 +1248,8 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
     phone_viewport: phoneView ? REVIEW_PHONE_VIEWPORT.label : null,
     steps: stepCount,
     variants: variantNames.length ? variantNames : ["default"],
+    schemes,
+    defaultScheme,
     tiles: manifestTiles,
     sheets: manifestSheets,
   };
@@ -1591,17 +1612,20 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       await settleFrames(page, 3);
     }
 
-    // 5. Light & Dark theme toggle check
-    for (const theme of ["dark", "light"]) {
+    // 5. Theme toggle check, for the schemes the page shows (light and dark without a theme). A
+    // one-scheme page must also hold its scheme when asked for the other one.
+    for (const [theme, expected] of themeToggleChecks(parsedConfig)) {
       await page.evaluate((t) => window.__studio.setTheme(t), theme);
       await settleFrames(page, 4);
       const tCheck = await page.evaluate(() => ({
         domTheme: document.documentElement.dataset.theme,
         stateTheme: window.__studio.state().theme,
       }));
-      if (tCheck.domTheme !== theme || tCheck.stateTheme !== theme) {
+      if (tCheck.domTheme !== expected || tCheck.stateTheme !== expected) {
         failures.push(
-          `[${vp.label}] setTheme("${theme}") mismatch (dom="${tCheck.domTheme}", state="${tCheck.stateTheme}")`,
+          theme === expected
+            ? `[${vp.label}] setTheme("${theme}") mismatch (dom="${tCheck.domTheme}", state="${tCheck.stateTheme}")`
+            : `[${vp.label}] setTheme("${theme}") left the page's one scheme "${expected}" (dom="${tCheck.domTheme}", state="${tCheck.stateTheme}")`,
         );
       }
     }
@@ -1649,27 +1673,14 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     }
 
     // Restore initial state cleanly before shooting PNGs
-    await restoreInitialState(page, defaultVariant);
+    await restoreInitialState(page, defaultVariant, pageSchemes(parsedConfig).defaultScheme);
 
     // 7. Optional screenshots on primary viewport
     if (shotsDir) {
       mkdirSync(shotsDir, { recursive: true });
-      const midIdx = Math.min(stepCount - 1, Math.max(1, Math.floor(stepCount / 2)));
-      const finalIdx = Math.max(0, stepCount - 1);
-
+      // Each frame is named by the scheme it shows (scripts/lib/studio-config.mjs frameShots).
       const prefix = vp.phone ? `phone-${vp.label}-` : "";
-      const captures = [
-        { name: `${prefix}step0-light.png`, step: 0, theme: "light" },
-        { name: `${prefix}step0-dark.png`, step: 0, theme: "dark" },
-        { name: `${prefix}mid-focus.png`, step: midIdx, theme: "light" },
-        { name: `${prefix}final-step.png`, step: finalIdx, theme: "light" },
-      ];
-
-      if (allSteps) {
-        for (let k = 0; k < stepCount; k++) {
-          captures.push({ name: `${prefix}step${k}-light.png`, step: k, theme: "light" });
-        }
-      }
+      const captures = frameShots(parsedConfig, { stepCount, allSteps, prefix });
 
       for (const cap of captures) {
         await page.evaluate(
@@ -1692,7 +1703,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       for (const f of checkClickKeepsInputs(await auditClickKeepsInputs(page, stepCount, variantNames))) {
         failures.push(`[${vp.label}] ${f}`);
       }
-      await restoreInitialState(page, defaultVariant);
+      await restoreInitialState(page, defaultVariant, pageSchemes(parsedConfig).defaultScheme);
     }
 
     // 8. Challenge reachability sweep (variants × control extremes)
@@ -1779,7 +1790,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
           );
         }
       }
-      await restoreInitialState(page, defaultVariant);
+      await restoreInitialState(page, defaultVariant, pageSchemes(parsedConfig).defaultScheme);
     }
 
     if (runOnce && !fast) {
