@@ -69,6 +69,8 @@ export interface ThemePalette {
   inkSecondary: string;
   inkMuted: string;
   inkOnGraphite: string;
+  /** Secondary text on a graphite card. */
+  inkOnGraphiteSecondary: string;
   zoneFill: string;
   zoneStroke: string;
   connectorStroke: string;
@@ -82,6 +84,10 @@ export interface ThemePalette {
   shadowOpacity: number;
   accents: Record<AccentKey, string>;
   accentTints: Record<AccentKey, string>;
+  /** Text drawn on an accent fill (a badge, a packet label). */
+  inkOnAccent: Record<AccentKey, string>;
+  /** The light ring around packet and pulse cores. */
+  haloStroke: string;
   tactile: TactilePalette;
 }
 
@@ -104,6 +110,7 @@ export const THEME_PALETTES: Record<StudioTheme, ThemePalette> = {
     inkSecondary: "#5b5e66",
     inkMuted: "#81858f",
     inkOnGraphite: "#f7f6f2",
+    inkOnGraphiteSecondary: "rgba(247, 246, 242, 0.72)",
     zoneFill: "rgba(235, 233, 226, 0.38)",
     zoneStroke: "rgba(45, 48, 54, 0.22)",
     connectorStroke: "rgba(45, 48, 54, 0.44)",
@@ -129,6 +136,14 @@ export const THEME_PALETTES: Record<StudioTheme, ThemePalette> = {
       teal: "rgba(13, 148, 136, 0.11)",
       gold: "rgba(214, 150, 36, 0.12)",
     },
+    inkOnAccent: {
+      orange: "#ffffff",
+      cobalt: "#ffffff",
+      ember: "#ffffff",
+      teal: "#ffffff",
+      gold: "#ffffff",
+    },
+    haloStroke: "#ffffff",
     tactile: {
       plateFill: "#f0eee6",
       plateStroke: "rgba(27, 27, 25, 0.11)",
@@ -168,6 +183,7 @@ export const THEME_PALETTES: Record<StudioTheme, ThemePalette> = {
     inkSecondary: "#a3a7b2",
     inkMuted: "#747986",
     inkOnGraphite: "#f7f6f2",
+    inkOnGraphiteSecondary: "rgba(247, 246, 242, 0.72)",
     zoneFill: "rgba(26, 29, 36, 0.44)",
     zoneStroke: "rgba(255, 255, 255, 0.15)",
     connectorStroke: "rgba(226, 230, 240, 0.44)",
@@ -193,6 +209,14 @@ export const THEME_PALETTES: Record<StudioTheme, ThemePalette> = {
       teal: "rgba(45, 212, 191, 0.15)",
       gold: "rgba(234, 179, 8, 0.16)",
     },
+    inkOnAccent: {
+      orange: "#ffffff",
+      cobalt: "#ffffff",
+      ember: "#ffffff",
+      teal: "#ffffff",
+      gold: "#ffffff",
+    },
+    haloStroke: "#ffffff",
     tactile: {
       plateFill: "#161a21",
       plateStroke: "rgba(255, 255, 255, 0.08)",
@@ -215,6 +239,76 @@ export const THEME_PALETTES: Record<StudioTheme, ThemePalette> = {
     },
   },
 };
+
+/* -------------------------------------------------------------------------- */
+/*  Page Theme: palette merge and effective scheme                            */
+/* -------------------------------------------------------------------------- */
+
+// A page may carry a theme as `globalThis.STUDIO_THEME = {schemes, engineC: {light, dark}}`, written before the
+// engine bundle runs. Its values are deep-merged over a copy of the built-in palettes, key by key; THEME_PALETTES
+// itself is never changed. Only keys the built-in palette has, holding a value of the same type, are taken, so a page
+// can never leave a fill undefined.
+
+type PlainRecord = Record<string, unknown>;
+
+function isPlainRecord(v: unknown): v is PlainRecord {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function mergeKnown(base: PlainRecord, over: PlainRecord): void {
+  for (const [key, value] of Object.entries(over)) {
+    if (!Object.prototype.hasOwnProperty.call(base, key)) continue;
+    const current = base[key];
+    if (isPlainRecord(current)) {
+      if (isPlainRecord(value)) mergeKnown(current, value);
+    } else if (typeof value === typeof current && (typeof value !== "number" || Number.isFinite(value))) {
+      base[key] = value;
+    }
+  }
+}
+
+function pageTheme(): PlainRecord | null {
+  const g = (globalThis as { STUDIO_THEME?: unknown }).STUDIO_THEME;
+  return isPlainRecord(g) ? g : null;
+}
+
+let paletteCache: { source: PlainRecord | null; palettes: Record<StudioTheme, ThemePalette> } | null = null;
+
+/** The palettes this page draws with: the built-ins, with the page theme's `engineC` values merged over a copy.
+ *  Rebuilt whenever `globalThis.STUDIO_THEME` is a different object, and published as
+ *  `globalThis.__STUDIO_ENGINE_PALETTE` for checks that read the rendered page. */
+export function resolvedPalettes(): Record<StudioTheme, ThemePalette> {
+  const source = pageTheme();
+  if (paletteCache && paletteCache.source === source) return paletteCache.palettes;
+  const palettes: Record<StudioTheme, ThemePalette> = {
+    light: structuredClone(THEME_PALETTES.light),
+    dark: structuredClone(THEME_PALETTES.dark),
+  };
+  const engineC = source && isPlainRecord(source.engineC) ? source.engineC : null;
+  for (const scheme of ["light", "dark"] as const) {
+    const over = engineC ? engineC[scheme] : null;
+    if (isPlainRecord(over)) mergeKnown(palettes[scheme] as unknown as PlainRecord, over);
+  }
+  paletteCache = { source, palettes };
+  (globalThis as { __STUDIO_ENGINE_PALETTE?: unknown }).__STUDIO_ENGINE_PALETTE = palettes;
+  return palettes;
+}
+
+/** The palette for one scheme, after the page theme (see resolvedPalettes). */
+export function paletteFor(scheme: StudioTheme): ThemePalette {
+  return resolvedPalettes()[scheme === "dark" ? "dark" : "light"];
+}
+
+/** The scheme Engine C draws in. A page theme that declares one scheme holds the drawing in it, whatever was asked. */
+export function effectiveScheme(asked: unknown): StudioTheme {
+  const schemes = pageTheme()?.schemes;
+  if (Array.isArray(schemes) && schemes.length === 1 && (schemes[0] === "light" || schemes[0] === "dark")) {
+    return schemes[0];
+  }
+  return asked === "dark" ? "dark" : "light";
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Pure Math, Grid Snapping & Spring Physics                                 */
@@ -1785,7 +1879,7 @@ export function createEditorialStage(
     height: opts.height ?? 640,
   };
   const grid = opts.grid ?? 16;
-  let theme: StudioTheme = opts.theme === "dark" ? "dark" : "light";
+  let theme: StudioTheme = effectiveScheme(opts.theme);
 
   const presets: Record<string, CameraPreset> = {
     hero: { x: logicalSize.width * 0.5, y: logicalSize.height * 0.5, zoom: 1 },
@@ -2007,7 +2101,7 @@ export function createEditorialStage(
   svg.appendChild(worldGroup);
 
   function syncThemeDefs(): void {
-    const pal = THEME_PALETTES[theme];
+    const pal = paletteFor(theme);
     setAttrs(feDropShadow, {
       "flood-color": pal.shadowColor,
       "flood-opacity": pal.shadowOpacity,
@@ -2248,15 +2342,18 @@ export function createEditorialStage(
         "font-size": "11",
         "font-weight": "500",
       });
-      const valuePillBg = svgEl("rect", { rx: "6", ry: "6" });
+      // data-ec-fit pairs each label with the background it must fit inside (a fit check reads the pairs).
+      const valuePillBg = svgEl("rect", { rx: "6", ry: "6", "data-ec-fit": `${id}:value` });
       const valueText = svgEl("text", {
+        "data-ec-fit": `${id}:value`,
         "font-family": "var(--mono, ui-monospace, monospace)",
         "font-size": "12",
         "font-weight": "600",
         "text-anchor": "middle",
       });
-      const badgeBg = svgEl("rect", { rx: "999", ry: "999" });
+      const badgeBg = svgEl("rect", { rx: "999", ry: "999", "data-ec-fit": `${id}:badge` });
       const badgeText = svgEl("text", {
+        "data-ec-fit": `${id}:badge`,
         "font-family": "var(--mono, ui-monospace, monospace)",
         "font-size": "9.5",
         "font-weight": "600",
@@ -2413,8 +2510,9 @@ export function createEditorialStage(
       const el = svgEl("g", { class: "ec-packet", "data-id": id });
       const glowCircle = svgEl("circle", { r: "11", filter: "url(#ec-packet-glow)" });
       const coreCircle = svgEl("circle", { r: "5.2" });
-      const labelBg = svgEl("rect", { rx: "999", ry: "999" });
+      const labelBg = svgEl("rect", { rx: "999", ry: "999", "data-ec-fit": `${id}:label` });
       const labelText = svgEl("text", {
+        "data-ec-fit": `${id}:label`,
         "font-family": "var(--mono, ui-monospace, monospace)",
         "font-size": "9.5",
         "font-weight": "600",
@@ -2908,7 +3006,7 @@ export function createEditorialStage(
   }
 
   function setTheme(nextTheme: StudioTheme): void {
-    theme = nextTheme === "dark" ? "dark" : "light";
+    theme = effectiveScheme(nextTheme);
     syncThemeDefs();
   }
 
@@ -3071,7 +3169,7 @@ export function createEditorialStage(
 
   function drawCanvasBackdrop(cam: CameraState, scale: number): void {
     if (!ctx2d) return;
-    const pal = THEME_PALETTES[theme];
+    const pal = paletteFor(theme);
     const vw = viewport.width;
     const vh = viewport.height;
 
@@ -3158,7 +3256,7 @@ export function createEditorialStage(
   // ---- Main Render & Spring Step Loop ----
   function render(dt = 0.016): void {
     const safeDt = Number.isFinite(dt) ? Math.max(0, Math.min(0.1, dt)) : 0.016;
-    const pal = THEME_PALETTES[theme];
+    const pal = paletteFor(theme);
 
     // 1. Step camera springs
     if (!isDragging) {
@@ -3520,7 +3618,7 @@ export function createEditorialStage(
 
       const textLeft = accent ? 18 : 14;
       const titleColor = isGraphite ? pal.inkOnGraphite : pal.ink;
-      const subColor = isGraphite ? "rgba(247, 246, 242, 0.72)" : pal.inkSecondary;
+      const subColor = isGraphite ? pal.inkOnGraphiteSecondary : pal.inkSecondary;
 
       const hasSub = Boolean(ent.spec.subtitle);
       const hasVal = Boolean(ent.spec.value);
@@ -3593,7 +3691,7 @@ export function createEditorialStage(
         setAttrs(ent.badgeText, {
           x: bx + bw * 0.5,
           y: by + bh * 0.5 + 3.2,
-          fill: "#ffffff",
+          fill: accent ? pal.inkOnAccent[accent] : pal.inkOnGraphite,
         });
         ent.badgeBg.style.display = "";
         ent.badgeText.style.display = "";
@@ -3731,7 +3829,7 @@ export function createEditorialStage(
       ent.el.setAttribute("transform", `translate(${pt.x.toFixed(2)}, ${pt.y.toFixed(2)})`);
 
       setAttrs(ent.glowCircle, { fill: color, opacity: theme === "dark" ? 0.52 : 0.36 });
-      setAttrs(ent.coreCircle, { fill: color, stroke: "#ffffff", "stroke-width": 1.6 });
+      setAttrs(ent.coreCircle, { fill: color, stroke: pal.haloStroke, "stroke-width": 1.6 });
 
       if (ent.spec.label) {
         const lbl = ent.spec.label;
@@ -3748,7 +3846,7 @@ export function createEditorialStage(
         setAttrs(ent.labelText, {
           x: 0,
           y: -24 + lh * 0.5,
-          fill: "#ffffff",
+          fill: pal.inkOnAccent[accent],
         });
         ent.labelBg.style.display = "";
         ent.labelText.style.display = "";
@@ -4663,7 +4761,7 @@ export function createEditorialStage(
             cx: pt.x,
             cy: pt.y,
             fill: accentColor,
-            stroke: "#ffffff",
+            stroke: pal.haloStroke,
             "stroke-width": 1.35,
           });
           ent.pulseHalo.style.display = "";

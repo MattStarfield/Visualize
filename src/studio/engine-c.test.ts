@@ -8,11 +8,15 @@ import {
   buildRoundedOrthogonalPath,
   computeFlowPipeGeometry,
   computeLiftArcOffset,
+  createEditorialStage,
+  effectiveScheme,
   fitScale,
   formatFlowPipeLabel,
   logicalToViewport,
   MIN_LABEL_FONT_PX,
+  paletteFor,
   pinchCamera,
+  resolvedPalettes,
   routeOrthogonal,
   sampleCubicBezier,
   samplePolyline,
@@ -497,5 +501,240 @@ describe("pinch and wheel zoom maths", () => {
     const screen = logicalToViewport(anchor, next, viewport, logical);
     assert.ok(close(screen.x, cursor.x) && close(screen.y, cursor.y));
     assert.equal(next.zoom, 1.8);
+  });
+});
+
+
+/* -------------------------------------------------------------------------- */
+/*  Page theme: palette merge, effective scheme, fit pairs                    */
+/* -------------------------------------------------------------------------- */
+
+type G = { STUDIO_THEME?: unknown; __STUDIO_ENGINE_PALETTE?: unknown; document?: unknown; window?: unknown };
+const g = globalThis as unknown as G;
+
+function withTheme<T>(theme: unknown, fn: () => T): T {
+  const had = Object.prototype.hasOwnProperty.call(g, "STUDIO_THEME");
+  const prev = g.STUDIO_THEME;
+  g.STUDIO_THEME = theme;
+  try {
+    return fn();
+  } finally {
+    if (had) g.STUDIO_THEME = prev;
+    else delete g.STUDIO_THEME;
+  }
+}
+
+/** A one-scheme dark theme: the built-in dark set, with an invented green and a changed ground, in both keys. */
+function oneSchemeDark(): Record<string, unknown> {
+  const dark = structuredClone(THEME_PALETTES.dark) as unknown as Record<string, unknown>;
+  dark.bg = "#202020";
+  (dark.accents as Record<string, string>).orange = "#33aa55";
+  (dark.inkOnAccent as Record<string, string>).orange = "#101010";
+  return { schemes: ["dark"], engineC: { light: dark, dark } };
+}
+
+describe("Engine C — page theme", () => {
+  it("draws the built-in palettes, unchanged, when the page has no theme", () => {
+    const before = JSON.stringify(THEME_PALETTES);
+    withTheme(undefined, () => {
+      assert.deepEqual(paletteFor("light"), THEME_PALETTES.light);
+      assert.deepEqual(paletteFor("dark"), THEME_PALETTES.dark);
+      assert.notEqual(paletteFor("light"), THEME_PALETTES.light, "a copy, never the export itself");
+      assert.equal(effectiveScheme("dark"), "dark");
+      assert.equal(effectiveScheme("light"), "light");
+      assert.equal(effectiveScheme("anything"), "light");
+    });
+    assert.equal(JSON.stringify(THEME_PALETTES), before);
+  });
+
+  it("defaults the three keys a theme adds to today's literals", () => {
+    for (const scheme of ["light", "dark"] as const) {
+      const pal = THEME_PALETTES[scheme];
+      assert.deepEqual(pal.inkOnAccent, { orange: "#ffffff", cobalt: "#ffffff", ember: "#ffffff", teal: "#ffffff", gold: "#ffffff" });
+      assert.equal(pal.inkOnGraphiteSecondary, "rgba(247, 246, 242, 0.72)");
+      assert.equal(pal.haloStroke, "#ffffff");
+    }
+  });
+
+  it("merges a one-scheme theme over a copy, whatever order the tests run in", () => {
+    const before = JSON.stringify(THEME_PALETTES);
+    withTheme(oneSchemeDark(), () => {
+      for (const asked of ["light", "dark"] as const) {
+        const pal = paletteFor(asked);
+        assert.equal(pal.bg, "#202020");
+        assert.equal(pal.accents.orange, "#33aa55");
+        assert.equal(pal.inkOnAccent.orange, "#101010");
+        assert.equal(pal.accents.cobalt, THEME_PALETTES.dark.accents.cobalt);
+        assert.equal(effectiveScheme(asked), "dark");
+      }
+      const published = g.__STUDIO_ENGINE_PALETTE as { light: { bg: string }; dark: { bg: string } };
+      assert.equal(published.light.bg, "#202020");
+      assert.equal(published.dark.bg, "#202020");
+    });
+    assert.equal(JSON.stringify(THEME_PALETTES), before);
+    withTheme(undefined, () => assert.equal(paletteFor("light").bg, THEME_PALETTES.light.bg));
+  });
+
+  it("takes only known keys of the same type, so a page cannot leave a fill undefined", () => {
+    const theme = {
+      schemes: ["light", "dark"],
+      engineC: {
+        // JSON.parse makes "__proto__" an own key, as a theme file read from disk would.
+        light: {
+          ...JSON.parse('{"__proto__": {"polluted": true}, "cardFill": {"clayLight": "#010203", "extra": "#040506"}}'),
+          bg: 42, accents: "#000000", ink: null, shadowOpacity: Number.NaN, unknownKey: "#123456",
+        },
+        dark: ["not", "an", "object"],
+      },
+    };
+    withTheme(theme, () => {
+      const light = paletteFor("light") as unknown as Record<string, unknown>;
+      assert.equal(light.bg, THEME_PALETTES.light.bg);
+      assert.deepEqual(light.accents, THEME_PALETTES.light.accents);
+      assert.equal(light.ink, THEME_PALETTES.light.ink);
+      assert.equal(light.shadowOpacity, THEME_PALETTES.light.shadowOpacity);
+      assert.equal("unknownKey" in light, false);
+      assert.deepEqual(light.cardFill, { ...THEME_PALETTES.light.cardFill, clayLight: "#010203" });
+      assert.equal(({} as Record<string, unknown>).polluted, undefined);
+      assert.deepEqual(paletteFor("dark"), THEME_PALETTES.dark);
+      assert.equal(effectiveScheme("light"), "light", "a two-scheme theme follows the request");
+    });
+    const rebuilt = resolvedPalettes();
+    assert.deepEqual(rebuilt.light, THEME_PALETTES.light);
+  });
+});
+
+/** Just enough DOM for createEditorialStage: elements that keep their attributes and children. */
+class FakeEl {
+  tagName: string;
+  attrs = new Map<string, string>();
+  children: FakeEl[] = [];
+  style: Record<string, string> = {};
+  textContent = "";
+  parentElement: FakeEl | null = null;
+  clientWidth = 1120;
+  clientHeight = 640;
+  width = 0;
+  height = 0;
+  constructor(tag: string) {
+    this.tagName = tag;
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, String(v));
+  }
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+  }
+  appendChild(c: FakeEl): FakeEl {
+    c.parentElement = this;
+    this.children.push(c);
+    return c;
+  }
+  insertBefore(c: FakeEl): FakeEl {
+    return this.appendChild(c);
+  }
+  removeChild(c: FakeEl): FakeEl {
+    this.children = this.children.filter((x) => x !== c);
+    return c;
+  }
+  remove(): void {
+    this.parentElement?.removeChild(this);
+  }
+  querySelector(): null {
+    return null;
+  }
+  addEventListener(): void {}
+  removeEventListener(): void {}
+  setPointerCapture(): void {}
+  releasePointerCapture(): void {}
+  getContext(): null {
+    return null;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: 1120, height: 640, right: 1120, bottom: 640, x: 0, y: 0 };
+  }
+  all(tag: string): FakeEl[] {
+    const out: FakeEl[] = [];
+    const walk = (e: FakeEl) => {
+      if (e.tagName === tag) out.push(e);
+      e.children.forEach(walk);
+    };
+    walk(this);
+    return out;
+  }
+}
+
+function withFakeDom<T>(fn: (canvas: FakeEl) => T): T {
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  const body = new FakeEl("body");
+  g.document = { body, createElementNS: (_ns: string, tag: string) => new FakeEl(tag), createElement: (tag: string) => new FakeEl(tag) };
+  g.window = { innerWidth: 1120, innerHeight: 640, devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} };
+  const canvas = body.appendChild(new FakeEl("canvas"));
+  try {
+    return fn(canvas);
+  } finally {
+    g.document = prevDoc;
+    g.window = prevWin;
+  }
+}
+
+function tactileFlood(svg: FakeEl): string | null {
+  const flood = svg.all("feDropShadow").map((e) => e.getAttribute("flood-color"));
+  return flood.includes("#000000") ? "dark" : flood.includes("#141412") ? "light" : null;
+}
+
+describe("Engine C — a one-scheme page holds its scheme", () => {
+  it("keeps the declared scheme for opts.theme and setTheme alike", () => {
+    withTheme(oneSchemeDark(), () =>
+      withFakeDom((canvas) => {
+        const stage = createEditorialStage(canvas as unknown as HTMLCanvasElement, { theme: "light" });
+        const svg = stage.svg as unknown as FakeEl;
+        assert.equal(tactileFlood(svg), "dark", "opts.theme light leaves the drawing dark");
+        stage.setTheme("light");
+        assert.equal(tactileFlood(svg), "dark", "setTheme light leaves the drawing dark");
+        stage.destroy();
+      }),
+    );
+  });
+
+  it("follows the request with no theme, as before", () => {
+    withTheme(undefined, () =>
+      withFakeDom((canvas) => {
+        const stage = createEditorialStage(canvas as unknown as HTMLCanvasElement, { theme: "light" });
+        const svg = stage.svg as unknown as FakeEl;
+        assert.equal(tactileFlood(svg), "light");
+        stage.setTheme("dark");
+        assert.equal(tactileFlood(svg), "dark");
+        stage.destroy();
+      }),
+    );
+  });
+
+  it("marks each badge, value pill and packet label pair with data-ec-fit", () => {
+    withTheme(undefined, () =>
+      withFakeDom((canvas) => {
+        const stage = createEditorialStage(canvas as unknown as HTMLCanvasElement, {});
+        stage.upsertNode("pm", { x: 100, y: 100, w: 200, h: 64, title: "PM", value: "12", badge: "live", accent: "cobalt" });
+        stage.upsertPacket("p1", { connectorId: "c1", progress: 0.5, label: "msg", accent: "teal" });
+        const svg = stage.svg as unknown as FakeEl;
+        const pairs = new Map<string, string[]>();
+        for (const tag of ["rect", "text"]) {
+          for (const e of svg.all(tag)) {
+            const id = e.getAttribute("data-ec-fit");
+            if (id) pairs.set(id, [...(pairs.get(id) ?? []), tag]);
+          }
+        }
+        assert.deepEqual(Object.fromEntries(pairs), {
+          "pm:value": ["rect", "text"],
+          "pm:badge": ["rect", "text"],
+          "p1:label": ["rect", "text"],
+        });
+        stage.destroy();
+      }),
+    );
   });
 });
