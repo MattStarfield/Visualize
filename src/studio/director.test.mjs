@@ -4,6 +4,11 @@ import vm from "node:vm";
 import { studioPage, esc, normalizeVoice } from "./director.mjs";
 import { normalizeDisplayText } from "../../scripts/studio-voice.mjs";
 import { stepParams as auditStepParams } from "../../scripts/lib/narration-audit.mjs";
+import { createHash } from "node:crypto";
+import { dirname as pathDirname, join as pathJoin } from "node:path";
+import { fileURLToPath as toPath } from "node:url";
+import { readStudioConfig } from "../../scripts/lib/studio-config.mjs";
+import { computeContentSha256 } from "../../scripts/lib/content-hash.mjs";
 
 const sampleSpec = () => ({
   title: "High-Bypass Turbofan",
@@ -988,5 +993,117 @@ test("the narration audit's stepParams equals the player's step inputs in every 
       rt.api.seekStep(k);
       assert.deepEqual({ ...rt.api.state().params }, auditStepParams(config, k, v.name), `step ${k} under ${v.name}`);
     }
+  }
+});
+
+
+// ---- Page themes ---------------------------------------------------------------------------------------------------
+
+const SAMPLE_THEME = pathJoin(pathDirname(toPath(import.meta.url)), "../../test/fixtures/themes/sample/theme.json");
+
+/** The page with the runtime function's source cut out: everything studioPage writes around it. */
+function withoutRuntime(html) {
+  const start = html.indexOf("\n(function directorRuntime(");
+  const end = html.indexOf(")(STUDIO_CONFIG, typeof simModel");
+  assert.ok(start > 0 && end > start, "the page carries the runtime");
+  return html.slice(0, start) + "\n<runtime>" + html.slice(end);
+}
+
+// The SHA-256 of studioPage(sampleSpec()) without the runtime source, as the commit before themes wrote it. The
+// runtime itself gains the one-scheme hold, which only a page with a theme turns on (tested below).
+const UNTHEMED_PAGE_SHA256 = "7993c97e40eedb0057f3168badec465f5a6e8f2b4ab3724b3f1b25ac9a41cbaa";
+
+test("studioPage writes the same page as before when no theme is given", () => {
+  const prev = process.env.VISUALIZE_THEME_FILE;
+  delete process.env.VISUALIZE_THEME_FILE;
+  try {
+    const html = studioPage(sampleSpec());
+    const got = createHash("sha256").update(withoutRuntime(html)).digest("hex");
+    assert.equal(got, UNTHEMED_PAGE_SHA256);
+    assert.ok(!html.includes("STUDIO_THEME") && !html.includes("data-studio-theme"));
+    assert.equal("theme" in extractConfig(html), false);
+  } finally {
+    if (prev !== undefined) process.env.VISUALIZE_THEME_FILE = prev;
+  }
+});
+
+/** A one-scheme dark theme object from the built-in dark values (no sans face, so it needs no folder). */
+async function darkTheme() {
+  const { builtinTheme } = await import("./theme.mjs");
+  return { ...builtinTheme("dark"), name: "test-dark", label: "Test dark" };
+}
+
+test("studioPage applies a theme file: one theme style, one engine global, its config, and no theme button", () => {
+  const html = studioPage({ ...sampleSpec(), theme: SAMPLE_THEME, themeDefault: "dark" });
+  assert.equal(html.match(/<style data-studio-theme="sample">/g).length, 1);
+  const globals = html.match(/<script>globalThis\.STUDIO_THEME = .*;<\/script>\n/g);
+  assert.equal(globals.length, 1, "one one-line STUDIO_THEME script");
+  assert.ok(html.indexOf("globalThis.STUDIO_THEME") < html.indexOf("const STUDIO_CONFIG"));
+  assert.ok(!globals[0].includes("STUDIO_CONFIG = "));
+  assert.equal(html.match(/font-family: "Studio Sans";/g).length, 1, "exactly one Studio Sans face");
+  assert.ok(!html.includes('id="sd-theme-btn"'), "a one-scheme theme renders no theme button");
+  assert.match(html, /<html lang="en" data-theme="light">/, "the theme's scheme wins over themeDefault");
+  const cfg = extractConfig(html);
+  assert.equal(cfg.themeDefault, "light");
+  assert.deepEqual(Object.keys(cfg.theme), ["name", "label", "schemes", "defaultScheme", "sha256"]);
+  assert.equal(cfg.theme.name, "sample");
+  const keys = Object.keys(cfg);
+  assert.deepEqual(keys.slice(-3), ["theme", "phoneView", "voice"]);
+  assert.deepEqual(readStudioConfig(html).theme, cfg.theme);
+  // The main script is still the first multi-line script, so the page's own tools find it.
+  assert.ok(extractInlineScript(html).includes("const STUDIO_CONFIG"));
+});
+
+test("studioPage reads VISUALIZE_THEME_FILE, and refuses an invalid theme naming the key", async () => {
+  const prev = process.env.VISUALIZE_THEME_FILE;
+  try {
+    process.env.VISUALIZE_THEME_FILE = SAMPLE_THEME;
+    assert.equal(extractConfig(studioPage(sampleSpec())).theme.name, "sample");
+  } finally {
+    if (prev === undefined) delete process.env.VISUALIZE_THEME_FILE;
+    else process.env.VISUALIZE_THEME_FILE = prev;
+  }
+  const bad = await darkTheme();
+  bad.engineC.dark.accents.orange = "#fff;}";
+  assert.throws(() => studioPage({ ...sampleSpec(), theme: bad }), /engineC\.dark\.accents\.orange: not a colour/);
+});
+
+test("the content hash covers the theme", async () => {
+  const a = studioPage({ ...sampleSpec(), theme: SAMPLE_THEME });
+  const b = studioPage({ ...sampleSpec(), theme: await darkTheme() });
+  assert.notEqual(computeContentSha256(a), computeContentSha256(b));
+});
+
+test("a one-scheme page holds its scheme against setTheme, a #theme= link and the D key", async () => {
+  const spec = { ...sampleSpec(), theme: await darkTheme() };
+  const r = runRuntime(spec, { hash: "#theme=light&step=0" });
+  assert.equal(r.api.state().theme, "dark", "the initial #theme=light is ignored");
+  assert.equal(r.sandbox.document.documentElement.dataset.theme, "dark");
+  r.api.setTheme("light");
+  assert.equal(r.api.state().theme, "dark");
+  assert.equal(r.sandbox.document.documentElement.dataset.theme, "dark");
+  r.sandbox.window.location.hash = "#theme=light";
+  r.fireWindow("hashchange");
+  assert.equal(r.api.state().theme, "dark");
+  r.fireWindow("keydown", { key: "d", target: { tagName: "BODY" }, preventDefault() {} });
+  r.fireWindow("keydown", { key: "D", target: { tagName: "BODY" }, preventDefault() {} });
+  assert.equal(r.api.state().theme, "dark");
+  assert.equal(r.sandbox.document.body.dataset.theme, "dark");
+  assert.deepEqual(r.errors, []);
+});
+
+test("a two-scheme theme and an unthemed page still switch schemes", async () => {
+  const { builtinTheme } = await import("./theme.mjs");
+  const light = builtinTheme("light");
+  const two = { ...light, name: "test-two", label: "Test two", schemes: ["light", "dark"],
+    player: { ...light.player, ...builtinTheme("dark").player }, engineC: { ...light.engineC, ...builtinTheme("dark").engineC } };
+  for (const spec of [{ ...sampleSpec(), theme: two }, sampleSpec()]) {
+    const html = studioPage(spec);
+    assert.ok(html.includes('id="sd-theme-btn"'), "two schemes keep the theme button");
+    const r = runRuntime(spec);
+    r.api.setTheme("dark");
+    assert.equal(r.api.state().theme, "dark");
+    r.fireWindow("keydown", { key: "d", target: { tagName: "BODY" }, preventDefault() {} });
+    assert.equal(r.api.state().theme, "light");
   }
 });

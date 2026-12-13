@@ -7,6 +7,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { applyThemeToPage, loadTheme, themePieces } from "./theme.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FONTS = join(HERE, "../render/fonts");
@@ -311,10 +312,17 @@ function directorRuntime(CONFIG, externalSimModel) {
     VARIANTS.find((v) => v.name === name) || VARIANTS[0] || { name: "default", label: "Default", defaults: {} };
 
   const initialVariant = VARIANTS[0]?.name || "default";
+  // A page theme that declares one scheme holds the page in it: every Light or Dark request (the D key, a #theme=
+  // link, __studio.setTheme) is ignored, so state.theme and data-theme always name the scheme on screen.
+  const THEME_SCHEMES = Array.isArray(CONFIG.theme?.schemes) ? CONFIG.theme.schemes : null;
+  const FIXED_SCHEME =
+    THEME_SCHEMES && THEME_SCHEMES.length === 1 && (THEME_SCHEMES[0] === "light" || THEME_SCHEMES[0] === "dark")
+      ? THEME_SCHEMES[0]
+      : null;
   const state = {
     step: 0,
     variant: initialVariant,
-    theme: CONFIG.themeDefault === "dark" ? "dark" : "light",
+    theme: FIXED_SCHEME || (CONFIG.themeDefault === "dark" ? "dark" : "light"),
     playing: false,
     ended: false,
     narration: { status: "none", error: null },
@@ -1322,7 +1330,7 @@ function directorRuntime(CONFIG, externalSimModel) {
   }
 
   function setTheme(theme) {
-    state.theme = theme === "dark" ? "dark" : "light";
+    state.theme = FIXED_SCHEME || (theme === "dark" ? "dark" : "light");
     updateThemeUI();
     try {
       controller?.setTheme?.(state.theme);
@@ -1575,7 +1583,7 @@ function directorRuntime(CONFIG, externalSimModel) {
 
   // ---- Mount Scene Engine ----
   const initialHash = parseHash();
-  if (initialHash.theme === "dark" || initialHash.theme === "light") {
+  if (!FIXED_SCHEME && (initialHash.theme === "dark" || initialHash.theme === "light")) {
     state.theme = initialHash.theme;
   }
   if (initialHash.variant && VARIANTS.some((v) => v.name === initialHash.variant)) {
@@ -1766,13 +1774,19 @@ function directorRuntime(CONFIG, externalSimModel) {
  *   to a minimum size at phone width. Without it, a phone shows the desktop layout.
  * @param {string} [o.modelSrc]
  * @param {string} [o.engineBundle]
+ * @param {object|string} [o.theme] a page theme (src/studio/theme.mjs): an object (with o.themeDir, the folder of its
+ *   font) or a path to a theme.json. Without it, VISUALIZE_THEME_FILE names one; with neither the page is unthemed.
+ *   A theme's default scheme wins over themeDefault. An invalid theme throws, naming each bad key.
  */
 export function studioPage(o = {}) {
   const title = String(o.title ?? "Studio");
   const about = String(o.about ?? "");
   const hint = o.hint === undefined ? "Drag to orbit · Scroll to zoom" : String(o.hint ?? "");
   const sceneId = String(o.sceneId ?? "studio");
-  const themeDefault = o.themeDefault === "dark" ? "dark" : "light";
+  const theme = loadTheme({ theme: o.theme ?? undefined, dir: o.themeDir });
+  const pieces = theme ? themePieces(theme) : null;
+  const oneScheme = Boolean(pieces && pieces.config.schemes.length === 1);
+  const themeDefault = pieces ? pieces.defaultScheme : o.themeDefault === "dark" ? "dark" : "light";
   const variants = normalizeVariants(o.variants);
   const controls = normalizeControls(o.controls);
   const steps = normalizeSteps(o.steps);
@@ -1788,6 +1802,7 @@ export function studioPage(o = {}) {
     controls,
     steps,
     telemetry,
+    ...(pieces ? { theme: pieces.config } : {}),
     phoneView: o.phoneView === true,
     // Keep `voice` the last key: tools that strip narration from a page rely on it.
     voice: normalizeVoice(o.voice),
@@ -1833,7 +1848,7 @@ export function studioPage(o = {}) {
   const cleanedModel = safeScript(stripExports(o.modelSrc));
   const cleanedBundle = safeScript(o.engineBundle);
 
-  return `<!doctype html>
+  const html = `<!doctype html>
 <html lang="en" data-theme="${themeDefault}">
 <head>
 <meta charset="utf-8">
@@ -1863,7 +1878,7 @@ ${directorCss()}
     <div class="sd-right">
       <div class="sd-telemetry" id="sd-telemetry" aria-live="polite"></div>
       <div class="sd-utils">
-        <button type="button" class="sd-util-btn" id="sd-theme-btn" aria-label="Toggle color theme">${ICONS.theme}<span>${themeDefault === "dark" ? "Light" : "Dark"}</span></button>
+        ${oneScheme ? "" : `<button type="button" class="sd-util-btn" id="sd-theme-btn" aria-label="Toggle color theme">${ICONS.theme}<span>${themeDefault === "dark" ? "Light" : "Dark"}</span></button>`}
         <button type="button" class="sd-util-btn" id="sd-sound-btn" aria-pressed="true" aria-label="Toggle narration sound">${ICONS.sound}<span>Sound</span></button>
       </div>
     </div>
@@ -1920,4 +1935,6 @@ const STUDIO_CONFIG = ${safeJson(config)};
 </body>
 </html>
 `;
+  // The theme's face, style and engine global go in through one function, the one check-palette's pages use too.
+  return pieces ? applyThemeToPage(html, pieces) : html;
 }

@@ -370,19 +370,23 @@ export function sansFace(bytes) {
  * is not shaped that way, rather than leave a page half-themed.
  */
 export function applyThemeToPage(html, pieces) {
-  let out = String(html);
+  const page = String(html);
+  // The faces are edited only inside the page's first style element, so no text in a lesson's model or bundle can
+  // match them.
+  const styleStart = page.indexOf("<style>");
+  const styleEnd = styleStart < 0 ? -1 : page.indexOf("</style>", styleStart);
+  if (styleEnd < 0) throw new Error("the page has no style element");
+  let css = page.slice(styleStart, styleEnd);
   if (pieces.font.sansBytes) {
-    const face = onlyMatch(out, SANS_FACE_RE, "Studio Sans face");
-    out = out.replace(face, () => sansFace(pieces.font.sansBytes));
+    const face = onlyMatch(css, SANS_FACE_RE, "Studio Sans face");
+    css = css.replace(face, () => sansFace(pieces.font.sansBytes));
   }
   if (pieces.font.dropMono) {
-    const face = onlyMatch(out, MONO_FACE_RE, "Studio Mono face");
-    out = out.replace(face, () => "");
+    const face = onlyMatch(css, MONO_FACE_RE, "Studio Mono face");
+    css = css.replace(face, () => "");
   }
-  const styleEnd = out.indexOf("</style>");
-  if (styleEnd < 0) throw new Error("the page has no style element");
-  const at = styleEnd + "</style>".length;
-  out = `${out.slice(0, at)}\n<style data-studio-theme="${pieces.name}">\n${pieces.css}</style>${out.slice(at)}`;
+  let out = `${page.slice(0, styleStart)}${css}</style>`
+    + `\n<style data-studio-theme="${pieces.name}">\n${pieces.css}</style>${page.slice(styleEnd + "</style>".length)}`;
   const script = out.indexOf("\n<script>\n");
   if (script < 0) throw new Error("the page has no main script");
   out = `${out.slice(0, script)}\n<script>globalThis.STUDIO_THEME = ${safeJson(pieces.pageGlobal)};</script>${out.slice(script)}`;
