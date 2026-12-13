@@ -737,4 +737,25 @@ describe("Engine C — a one-scheme page holds its scheme", () => {
       }),
     );
   });
+
+  // The one colour an unthemed drawing changes: a badge with no accent sits on graphite, and its text now takes
+  // inkOnGraphite (#f7f6f2), the token every other text on graphite uses. It was a hard-coded #ffffff before page
+  // themes.
+  it("draws unthemed badge text on graphite in inkOnGraphite (#f7f6f2, was #ffffff)", () => {
+    withTheme(undefined, () =>
+      withFakeDom((canvas) => {
+        const stage = createEditorialStage(canvas as unknown as HTMLCanvasElement, { theme: "light" });
+        stage.upsertNode("pm", { x: 100, y: 100, w: 200, h: 64, title: "PM", badge: "live" });
+        stage.render(0);
+        const svg = stage.svg as unknown as FakeEl;
+        const fill = (tag: string) => svg.all(tag).find((e) => e.getAttribute("data-ec-fit") === "pm:badge")?.getAttribute("fill");
+        assert.equal(fill("rect"), MONOCHROME_TOKENS.graphite);
+        assert.equal(fill("text"), "#f7f6f2");
+        stage.setTheme("dark");
+        stage.render(0);
+        assert.equal(fill("text"), "#f7f6f2");
+        stage.destroy();
+      }),
+    );
+  });
 });
