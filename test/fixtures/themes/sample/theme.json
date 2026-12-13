@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "name": "sample",
+  "label": "Sample greys and green",
+  "schemes": [
+    "light"
+  ],
+  "defaultScheme": "light",
+  "fonts": {
+    "sans": {
+      "file": "manrope-latin.woff2",
+      "family": "Manrope",
+      "licence": {
+        "spdx": "OFL-1.1",
+        "file": "OFL.txt"
+      }
+    },
+    "mono": null
+  },
+  "player": {
+    "light": {
+      "ink": "#171717",
+      "ink-2": "#5e5e5e",
+      "ink-3": "#888888",
+      "hair": "rgba(23, 23, 23, 0.11)",
+      "hair-strong": "rgba(23, 23, 23, 0.22)",
+      "glass": "rgba(247, 247, 247, 0.78)",
+      "glass-strong": "rgba(251, 251, 251, 0.9)",
+      "glass-hover": "rgba(23, 23, 23, 0.06)",
+      "pill-active": "#2e8b57",
+      "pill-active-ink": "#f7f7f7",
+      "accent": "#2e8b57",
+      "verified": "#626262",
+      "verified-bg": "rgba(98, 98, 98, 0.1)",
+      "verified-hair": "rgba(98, 98, 98, 0.32)",
+      "leader-stroke": "rgba(23, 23, 23, 0.38)",
+      "leader-halo": "rgba(245, 245, 245, 0.9)"
+    }
+  },
+  "engineC": {
+    "light": {
+      "bg": "#f5f5f5",
+      "bgInner": "#f9f9f9",
+      "bgOuter": "#ebebeb",
+      "dot": "rgba(27, 27, 27, 0.095)",
+      "dotMajor": "rgba(27, 27, 27, 0.175)",
+      "cardFill": {
+        "clayLight": "#f6f6f6",
+        "clayMid": "#e9e9e9",
+        "clayDark": "#d1d1d1",
+        "graphite": "#303030"
+      },
+      "cardStroke": "rgba(48, 48, 48, 0.16)",
+      "cardStrokeStrong": "rgba(48, 48, 48, 0.3)",
+      "ink": "#171717",
+      "inkSecondary": "#5e5e5e",
+      "inkMuted": "#858585",
+      "inkOnGraphite": "#f6f6f6",
+      "inkOnGraphiteSecondary": "rgba(246, 246, 246, 0.72)",
+      "zoneFill": "rgba(233, 233, 233, 0.38)",
+      "zoneStroke": "rgba(48, 48, 48, 0.22)",
+      "connectorStroke": "rgba(48, 48, 48, 0.44)",
+      "connectorHalo": "rgba(245, 245, 245, 0.88)",
+      "pillBg": "#f6f6f6",
+      "pillStroke": "rgba(48, 48, 48, 0.18)",
+      "arrayHeaderBg": "#e9e9e9",
+      "arrayCellBg": "#f6f6f6",
+      "arrayDivider": "rgba(48, 48, 48, 0.14)",
+      "shadowColor": "#141414",
+      "shadowOpacity": 0.08,
+      "accents": {
+        "orange": "#2e8b57",
+        "cobalt": "#606060",
+        "ember": "#686868",
+        "teal": "#767676",
+        "gold": "#9b9b9b"
+      },
+      "accentTints": {
+        "orange": "rgba(46, 139, 87, 0.11)",
+        "cobalt": "rgba(96, 96, 96, 0.1)",
+        "ember": "rgba(104, 104, 104, 0.11)",
+        "teal": "rgba(118, 118, 118, 0.11)",
+        "gold": "rgba(155, 155, 155, 0.12)"
+      },
+      "inkOnAccent": {
+        "orange": "#ffffff",
+        "cobalt": "#ffffff",
+        "ember": "#ffffff",
+        "teal": "#ffffff",
+        "gold": "#ffffff"
+      },
+      "haloStroke": "#ffffff",
+      "tactile": {
+        "plateFill": "#eeeeee",
+        "plateStroke": "rgba(27, 27, 27, 0.11)",
+        "wellFill": "#e7e7e7",
+        "wellStroke": "rgba(27, 27, 27, 0.11)",
+        "wellInsetLine": "rgba(27, 27, 27, 0.12)",
+        "wellNumeral": "rgba(27, 27, 27, 0.28)",
+        "tileFill": "#fafafa",
+        "tileStroke": "#cecece",
+        "tileTopHighlight": "rgba(255, 255, 255, 0.88)",
+        "tileInk": "#1b1b1b",
+        "tileSubInk": "rgba(27, 27, 27, 0.5)",
+        "emptyKeyInk": "rgba(27, 27, 27, 0.34)",
+        "eyebrowInk": "rgba(27, 27, 27, 0.45)",
+        "tickInk": "rgba(27, 27, 27, 0.4)",
+        "linkTickInk": "rgba(27, 27, 27, 0.32)",
+        "threadInactive": "rgba(27, 27, 27, 0.14)",
+        "evictEdgeLine": "rgba(27, 27, 27, 0.24)",
+        "pipeTrack": "rgba(27, 27, 27, 0.1)"
+      }
+    }
+  }
+}
