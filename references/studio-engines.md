@@ -60,6 +60,15 @@ These rules are enforced directly in the engine tokens and shaders — do **not*
      - `teal`: `#0d9488` (`0x0d9488`) — verified state, clean flow, liquid/mist accents, secondary signal
      - `gold`: `#d69624` (`0xd69624`) — compression, torque, amber fluid, key state transitions
    - Never paint an entire machine or diagram in rainbow primaries.
+   - **Slots, not hues (page themes).** The accent names are roles a page theme may colour: under a theme, `orange`
+     is the theme's primary highlight, whatever its hue. The structure values above are Engine A's clay tones. Engine C draws
+     with its own built-in palette (`THEME_PALETTES` in `src/studio/engine-c.ts`, one set per scheme), and a page
+     theme's `engineC` values are deep-merged over a copy of it, key by key. Three keys exist for themes, with the
+     built-in values: `inkOnAccent` (text on an accent fill, white), `inkOnGraphiteSecondary` (secondary text on a
+     graphite card) and `haloStroke` (the ring around packet and pulse cores). A theme with one scheme holds Engine C
+     in that scheme, whatever `setTheme` asks, which covers the palette, the shadow floods and the scheme-keyed
+     opacities. The shadow floods stay near-black literals in `<defs>`; they are never painted as a fill or stroke,
+     and the palette check does not read them.
 
 2. **Light-Faithful Dark Mode**
    - Light canvas sits on warm gallery paper (`#f6f5f0`) with soft contact shadows.

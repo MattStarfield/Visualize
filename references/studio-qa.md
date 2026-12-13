@@ -7,7 +7,7 @@ Every Studio page follows one deterministic, end-to-end verified pipeline from a
 ## Why This Orchestration Architecture?
 
 1. **1 Focused Builder (Never Split a Compact Scene):** One Builder writes `model.mjs`, `model.test.mjs`, `scene.mjs`, and `build.mjs`. Splitting a ~250-line visual scene across multiple builders causes part-ID mismatches, anchor drift, and `simModel` vs storyboard inconsistencies.
-2. **1 Automated Headless Chrome Gate (`check-studio.mjs --shots`):** Proves offline loading, zero runtime/WebGL errors, valid telemetry, callout budget/bounds, UI clearance via `window.__studio.diagnostics()`, variant separation, theme switching, and captures 4 deterministic PNGs (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`).
+2. **1 Automated Headless Chrome Gate (`check-studio.mjs --shots`):** Proves offline loading, zero runtime/WebGL errors, valid telemetry, callout budget/bounds, UI clearance via `window.__studio.diagnostics()`, variant separation, theme switching, and captures 4 deterministic PNGs (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`; a page theme names each by the scheme it shows, below).
 3. **2 Parallel Read-Only Fresh-Context Final Verifiers (`studio-review.mjs`):** The Builder's own eyes are anchored on its own intent. Spawning two **disjoint, fresh-context, read-only** verifiers in parallel catches both subtle domain/physics bugs AND visual framing/aesthetic flaws before Kokoro voice synthesis ever runs.
 
 ---
@@ -78,6 +78,26 @@ node <dir>/build.mjs && node scripts/check-studio.mjs dist/<slug>.html --shots <
   - `step0-dark.png`
   - `mid-focus.png`
   - `final-step.png`
+- **A page theme names every shot by the scheme it shows** (`scripts/lib/studio-config.mjs` `frameShots`): step 0
+  in each scheme the theme declares, then `mid-focus.png` and `final-step.png` in its default scheme. A theme with one
+  dark scheme writes `step0-dark.png`, `mid-focus.png` and `final-step.png`, and no `step0-light.png`. Review tiles
+  follow the same rule (every step in the default scheme, step 0 and the last step in each other scheme), the
+  manifest records `schemes` and `defaultScheme`, and `--all-steps` writes `step<k>-<default>.png`. The theme toggle
+  check runs for the declared schemes; a one-scheme page must also hold its scheme when asked for the other.
+
+### Palette check (`scripts/check-palette.mjs`)
+
+`node scripts/check-palette.mjs <page.html> --theme <theme.json>` fails a themed page whose painted colours are not
+its theme's. For each declared scheme and each step it reads the computed fill and stroke of every visible painted SVG
+element and the colour, background and border colours of every visible element outside SVG and canvas, and prints
+`palette <scheme> step <k>: R,G,B on <tag.class> <property>` for each colour outside the theme. A colour matches when
+R, G and B are equal and alpha is within 0.02. The allowed set is read from the theme file, never from what the page
+declares; the flood-only `shadowColor` is not in it, and a `<line>`'s fill is skipped. It also fails when the `Studio
+Sans` face did not load and when a badge, value pill or packet label is wider than its background less 2 px
+(Engine C's `data-ec-fit` pairs, in every variant). `--builtin` reports the same findings as warnings against the
+page's own palette. A page with no Engine C palette (Engine A) is checked as a player only, and says so. It prints one
+summary line, `palette: <n> colours, <m> outside, font <ok|failed>, fit <ok|n overflow>`; `pnpm check:palette` runs its
+browser cases.
 
 ---
 
@@ -178,8 +198,8 @@ Spawn **two disjoint read-only agents with zero prior build context** at the sam
 
 | Verifier | Inputs (Read-Only) | Scope & Pass Criteria |
 | :--- | :--- | :--- |
-| **Verifier 1 — End-to-End Concept & Physics Auditor (Facts-First Adversarial)** | `<dir>/model.mjs` + `STUDIO_CONFIG` extracted from `dist/<slug>.html` **+ `step0-light.png` & `mid-focus.png`** | 0. **Facts-First Protocol:** state 3–5 non-negotiable real-world facts (`verifiedFacts[]`) *before* grading, then actively try to falsify the build against them.<br>1. Real-world physics / algorithmic accuracy (correct laws, conservation, order of magnitude, no inverted causes).<br>2. **Visual–Physical Layout Fidelity (closes the Geometry–Physics Crack):** inspect `step0-light.png` & `mid-focus.png` to confirm real hardware/anatomy placement (not an invented or over-symmetrized diagram).<br>3. `simModel` directionality (sliders & variants move every output in the true direction; no variant keys overwritten by `step.sim`).<br>4. Narration ↔ telemetry ↔ `tryOut` challenge alignment & end-to-end learner sense. |
-| **Verifier 2 — Visual Design Director (Adversarial, PNGs Only)** | **ONLY** the 4 fresh PNGs with vision (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`) | 1. **3D CAD / 2D Tactile silhouette, proportions & framing**: physically plausible 3D CAD cutaway (Engine A) or calm Braun/Rams tactile instrument (Engine C); zero dead space or edge cropping.<br>2. **Zero floating, clipped, or implausible joints**: all shafts, blades, pipes, actuators, vessels, plungers, or tiles connect physically and stay clear of top bar, subtitle pill, bottom dock, and `Now you try` card.<br>3. **Zero overlapping labels / threads**: ≤ 2 callouts (≤ 1 outer-margin in Engine C), crisp leaders landing on named features, zero crossed active threads or badge soup.<br>4. **Crisp Light & Light-Faithful Dark contrast**: warm gallery paper (`#f6f5f0`) and obsidian (`#111317`) both show bright, legible solids/matte-ivory tiles, vivid saturated invisible forces (`ACCENT_TOKENS`), and clear Dim & Illuminate focus. |
+| **Verifier 1 — End-to-End Concept & Physics Auditor (Facts-First Adversarial)** | `<dir>/model.mjs` + `STUDIO_CONFIG` extracted from `dist/<slug>.html` **+ `step0-light.png` & `mid-focus.png`** (with review shots, the contact sheets of the default scheme; a page theme's `step0-<default>.png`) | 0. **Facts-First Protocol:** state 3–5 non-negotiable real-world facts (`verifiedFacts[]`) *before* grading, then actively try to falsify the build against them.<br>1. Real-world physics / algorithmic accuracy (correct laws, conservation, order of magnitude, no inverted causes).<br>2. **Visual–Physical Layout Fidelity (closes the Geometry–Physics Crack):** inspect `step0-light.png` & `mid-focus.png` to confirm real hardware/anatomy placement (not an invented or over-symmetrized diagram).<br>3. `simModel` directionality (sliders & variants move every output in the true direction; no variant keys overwritten by `step.sim`).<br>4. Narration ↔ telemetry ↔ `tryOut` challenge alignment & end-to-end learner sense. |
+| **Verifier 2 — Visual Design Director (Adversarial, PNGs Only)** | **ONLY** the 4 fresh PNGs with vision (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`; a page theme's frames are named by its schemes) | 1. **3D CAD / 2D Tactile silhouette, proportions & framing**: physically plausible 3D CAD cutaway (Engine A) or calm Braun/Rams tactile instrument (Engine C); zero dead space or edge cropping.<br>2. **Zero floating, clipped, or implausible joints**: all shafts, blades, pipes, actuators, vessels, plungers, or tiles connect physically and stay clear of top bar, subtitle pill, bottom dock, and `Now you try` card.<br>3. **Zero overlapping labels / threads**: ≤ 2 callouts (≤ 1 outer-margin in Engine C), crisp leaders landing on named features, zero crossed active threads or badge soup.<br>4. **Crisp Light & Light-Faithful Dark contrast**: warm gallery paper (`#f6f5f0`) and obsidian (`#111317`) both show bright, legible solids/matte-ivory tiles, vivid saturated invisible forces (`ACCENT_TOKENS`), and clear Dim & Illuminate focus. |
 
 ### 4.3 Mandatory Fix Loop (`max_rounds = 2`)
 
@@ -206,7 +226,7 @@ Merge both passing verifier results into `<dir>/review.json` matching the exact 
   "modelSha256": "<exact model.mjs sha256 printed by studio-review.mjs brief>",
   "shotSha256s": {
     "step0-light.png": "<exact sha256>",
-    "step0-dark.png": "<exact sha256>",
+    "step0-dark.png": "<exact sha256> (a page theme: one entry per frame it names)",
     "mid-focus.png": "<exact sha256>",
     "final-step.png": "<exact sha256>"
   },

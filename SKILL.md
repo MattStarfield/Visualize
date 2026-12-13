@@ -56,8 +56,8 @@ Dispatch **both** disjoint read-only verifiers **in parallel** with zero prior b
 - **Claude Code:** `Agent` tool (2 parallel read-only calls; use a stronger/distinct model when available)
 - **Codex:** `spawn_agent` with `fork_turns="none"` (2 parallel calls; distinct model if configured)
 - **Antigravity:** `invoke_subagent` with `research` and `Model: "pro"` (2 parallel calls; or a cross-family verifier when configured)
-- **Verifier 1 — End-to-End Concept & Physics Auditor (Facts-First Adversarial + Visual Fidelity):** inspects `model.mjs` + `STUDIO_CONFIG` **AND** `step0-light.png` / `mid-focus.png` to close the Geometry–Physics Crack. Must list 3–5 non-negotiable real-world facts *first*, then actively try to falsify the math, narration, `tryOut`, and **real-world 3D component layout** (flagging stylized/invented geometry as a `blocker`).
-- **Verifier 2 — Visual Design Director:** inspects **ONLY** the 4 fresh PNGs (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`) — zero code bias — grading silhouette, grounded connections, proportions, callout clearance, and Light/Dark contrast.
+- **Verifier 1 — End-to-End Concept & Physics Auditor (Facts-First Adversarial + Visual Fidelity):** inspects `model.mjs` + `STUDIO_CONFIG` **AND** `step0-light.png` / `mid-focus.png` (under a page theme, `step0-<default scheme>.png`) to close the Geometry–Physics Crack. Must list 3–5 non-negotiable real-world facts *first*, then actively try to falsify the math, narration, `tryOut`, and **real-world 3D component layout** (flagging stylized/invented geometry as a `blocker`).
+- **Verifier 2 — Visual Design Director:** inspects **ONLY** the 4 fresh PNGs (`step0-light.png`, `step0-dark.png`, `mid-focus.png`, `final-step.png`; under a page theme, one `step0-<scheme>.png` per scheme the theme declares) — zero code bias — grading silhouette, grounded connections, proportions, callout clearance, and Light/Dark contrast.
 - **Fix Loop:** Any `blockers[]` triggers fix → rebuild → re-shoot → re-verify (up to `max_rounds = 2`). Non-blocking `nits[]` are logged without blocking.
 
 ### Step 5 — Seal & Verify Review Gate (Before Voiceover)

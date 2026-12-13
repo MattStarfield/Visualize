@@ -44,7 +44,8 @@ const html = studioPage({
 | `about` | `string` | No | Quiet single-line caption under `title`. |
 | `hint` | `string` | No | Subtle interaction hint under `about`. Defaults to `"Drag to orbit · Scroll to zoom"` (ideal for **Engine A** 3D CAD stages). Pass `hint: ""` for **Engine C** 2D tactile stages so no 3D orbit text is rendered. |
 | `sceneId` | `string` | Yes | Slug written to `body[data-scene]` and `window.__studio.state().sceneId`. |
-| `themeDefault` | `"light" \| "dark"` | No | Defaults to `"light"`. Users and QA can toggle anytime (`D` or `#theme=dark`). |
+| `themeDefault` | `"light" \| "dark"` | No | Defaults to `"light"`. Users and QA can toggle anytime (`D` or `#theme=dark`). A page theme's `defaultScheme` wins over it. |
+| `theme` | `object \| string` | No | A page theme (see **Page themes** below): a theme object (with `themeDir`, the folder of its font) or a path to a `theme.json`. Without it, the `VISUALIZE_THEME_FILE` environment variable names one; with neither the page is unthemed and written exactly as before. An invalid theme throws, naming each bad key. |
 | `variants` | `{ name, label, defaults? }[]` | No | What-if preset pills in the bottom dock (on a phone, a menu). Keys whose defaults differ across variants persist automatically when stepping through the story — **never override variant-controlled keys inside `step.sim`**! Every variant lists the same keys; a click changes only the keys whose values differ; shared starting values may live in `defaults` or in `step.sim` (a click on a variant gives a step exactly the inputs that seeking the step under that variant gives). |
 | `controls` | `{ id, label, min, max, step?, unit? }[]` | No | Live sliders tucked inside the collapsible **Tune** drawer (`T`). Values 0–1 with `unit: "%"` auto-format as `0%–100%`. |
 | `telemetry` | `{ id, label, formatSrc? }[]` | No | 2–4 quiet monospace KPIs in the top-right strip. `formatSrc` (string or function) receives `(sim, params, variant)` and returns a formatted string. |
@@ -53,6 +54,41 @@ const html = studioPage({
 | `voice` | `object \| null` | No | Parsed JSON from `scripts/studio-voice.mjs` (`{ variants: { [name]: [{ text, audio, type, duration }] } }`). The page stores each distinct clip once (a pool referenced by index), however many variants repeat it; `voice.json` keeps its own shape. Stays the last key of `STUDIO_CONFIG`. |
 | `modelSrc` | `string` | Yes | Raw JS string defining `function simModel(params, variant, t?)`. Leading `export` keywords are stripped automatically. |
 | `engineBundle` | `string` | Yes | Browser IIFE bundle (via `esbuild.buildSync`) that assigns `globalThis.STUDIO_SCENE = { mount }`. |
+
+### Page themes
+
+A page theme recolours both layers of a lesson, the player chrome and Engine C's drawing, from one `theme.json`, with
+no change to the lesson's code. `src/studio/theme.mjs` loads and checks it; `node src/studio/theme.mjs validate
+<theme.json>` prints `ok <name> <sha256>` or every error, and `node src/studio/theme.mjs export --scheme light|dark`
+prints a complete theme of the built-in values to start from.
+
+```json
+{"schema": 1, "name": "my-theme", "label": "My theme",
+ "schemes": ["dark"], "defaultScheme": "dark",
+ "fonts": {"sans": {"file": "my-sans.woff2", "family": "My Sans", "licence": {"spdx": "OFL-1.1", "file": "OFL.txt"}},
+           "mono": "system"},
+ "player": {"dark": {"ink": "#ffffff", "...": "every colour custom property of director.css"}},
+ "engineC": {"dark": {"bg": "#1c1c1e", "...": "every key of Engine C's THEME_PALETTES"}}}
+```
+
+- **Keys come from this repository.** `player` holds exactly the colour custom properties of `director.css`'s light block
+  (`--canvas` is derived from `engineC.bg`, `bgInner` and `bgOuter`, so the two layers share one ground); `engineC`
+  holds exactly the keys of `THEME_PALETTES`. A missing or unknown key is an error naming it, so a palette key added
+  here fails every theme that lacks it instead of falling back to a built-in colour.
+- **Grammar.** A colour is exactly `#rrggbb` or `rgba(R, G, B, A)`; `name` is lowercase letters, digits and `-`;
+  `label` refuses `< > { } ; " ' \ @ =` and control characters. `engineA` is reserved for the 3D drawing's theme.
+- **Font.** An optional woff2 sans face beside `theme.json` (at most 400 KiB, starting with `wOF2`, never a link) with
+  its licence file. It replaces the stock sans face, so the page carries one `Studio Sans` face. `mono: "system"` drops
+  the embedded mono face for the system monospace; `mono: null` keeps it.
+- **Schemes.** `["light"]`, `["dark"]` or `["light", "dark"]`. A theme with one scheme holds the page in it: the theme
+  button is not rendered, and the `D` key, a `#theme=` link and `__studio.setTheme` all leave the page in its scheme;
+  Engine C draws in that scheme too. A two-scheme theme switches as an unthemed page does.
+- **What the page carries.** A `<style data-studio-theme="<name>">` after the player's style, a one-line
+  `<script>globalThis.STUDIO_THEME = {schemes, engineC}</script>` before the main script (Engine C reads it when its
+  bundle runs), and `STUDIO_CONFIG.theme = {name, label, schemes, defaultScheme, sha256}` before `phoneView` and
+  `voice`, so the content hash covers the theme. `sha256` covers the file and its font.
+- **The build hands it over by environment.** A host sets `VISUALIZE_THEME_FILE=/path/theme.json` for the lesson's
+  `build.mjs`; nothing the lesson's own build script passes can keep `studioPage` from reading it.
 
 ---
 
