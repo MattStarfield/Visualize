@@ -1092,6 +1092,31 @@ test("a one-scheme page holds its scheme against setTheme, a #theme= link and th
   assert.deepEqual(r.errors, []);
 });
 
+// The scheme toggle on a page with no theme, step by step as the runtime ran it before page themes (the same steps
+// pass on the commit before them, 30a214bb): the page opens in themeDefault, a #theme= link wins at load and on
+// hashchange, and setTheme, the theme button and the D key switch it, with data-theme following on <html> and <body>.
+// The page hash above is pinned without the runtime source; this pins what the runtime does on an unthemed page.
+test("an unthemed page's scheme toggle and data-theme behave as before page themes", () => {
+  const spec = sampleSpec();
+  assert.ok(studioPage(spec).includes('id="sd-theme-btn"'), "an unthemed page keeps the theme button");
+  const seen = (r) => [r.api.state().theme, r.sandbox.document.documentElement.dataset.theme, r.sandbox.document.body.dataset.theme];
+  const pressD = (r) => r.fireWindow("keydown", { key: "d", target: { tagName: "BODY" }, preventDefault() {} });
+  const r = runRuntime(spec);
+  assert.deepEqual(seen(r), ["light", "light", "light"], "it opens in themeDefault");
+  r.api.setTheme("dark");
+  assert.deepEqual(seen(r), ["dark", "dark", "dark"]);
+  r.click("sd-theme-btn");
+  assert.deepEqual(seen(r), ["light", "light", "light"]);
+  pressD(r);
+  assert.deepEqual(seen(r), ["dark", "dark", "dark"]);
+  r.sandbox.window.location.hash = "#theme=light";
+  r.fireWindow("hashchange");
+  assert.deepEqual(seen(r), ["light", "light", "light"]);
+  const linked = runRuntime(spec, { hash: "#theme=dark&step=0" });
+  assert.deepEqual(seen(linked), ["dark", "dark", "dark"], "a #theme= link wins at load");
+  assert.deepEqual([...r.errors, ...linked.errors], []);
+});
+
 test("a two-scheme theme and an unthemed page still switch schemes", async () => {
   const { builtinTheme } = await import("./theme.mjs");
   const light = builtinTheme("light");

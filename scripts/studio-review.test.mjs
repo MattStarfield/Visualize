@@ -16,6 +16,7 @@ import {
   REVIEW_MANIFEST,
   expectedReviewTiles,
   readReviewManifest,
+  reviewCoverageErrors,
   shotPath,
   verifyReviewFile,
   expectedShots,
@@ -1300,6 +1301,32 @@ describe("a page theme with one scheme: shots, tiles and the brief", () => {
     const keys = [...expectedReviewTiles(themedCfg())];
     assert.ok(keys.every((k) => k.split("|")[1] === "dark"), keys.join(" "));
     assert.equal(keys.length, 6);
+  });
+
+  // expectedReviewTiles was light-first like the frames (the eighth light-first place #3547 folds in). Coverage is
+  // judged by the page's own schemes: a dark one-scheme page's tiles pass, a two-scheme page's still pass, a set
+  // missing a tile still fails, and neither page's set passes for the other.
+  it("judges review-tile coverage by the page's schemes, both ways", () => {
+    const tiles = (cfg) => [...expectedReviewTiles(cfg)].map((k) => {
+      const [viewport, theme, variant, step] = k.split("|");
+      return { viewport, theme, variant, step: Number(step) };
+    });
+    const dark = themedCfg();
+    const two = seamCfg();
+    assert.deepEqual(reviewCoverageErrors({ tiles: tiles(dark) }, dark), []);
+    assert.ok(tiles(dark).every((t) => t.theme === "dark"), "a dark one-scheme page needs no light tile");
+    assert.deepEqual(reviewCoverageErrors({ tiles: tiles(two) }, two), []);
+    assert.ok(new Set(tiles(two).map((t) => t.theme)).size === 2, "a two-scheme page still needs both schemes");
+    for (const cfg of [dark, two]) {
+      const short = tiles(cfg);
+      const [gone] = short.splice(1, 1);
+      const errs = reviewCoverageErrors({ tiles: short }, cfg);
+      assert.equal(errs.length, 1, errs.join("\n"));
+      assert.match(errs[0], /miss 1 tile\(s\) the page needs/);
+      assert.ok(errs[0].includes(`${gone.viewport}|${gone.theme}|${gone.variant}|${gone.step}`));
+    }
+    assert.match(reviewCoverageErrors({ tiles: tiles(dark) }, two)[0], /miss \d+ tile/);
+    assert.ok(reviewCoverageErrors({ tiles: tiles(two) }, dark).some((e) => /hold \d+ tile\(s\) the page does not have/.test(e)));
   });
 
   it("verifies a one-scheme dark set with no step0-light.png", () => {
