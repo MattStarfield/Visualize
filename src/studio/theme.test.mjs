@@ -15,6 +15,7 @@ import {
   validateTheme,
 } from "./theme.mjs";
 import { THEME_PALETTES } from "./engine-c.ts";
+import { ENGINE_A_BUILTIN } from "./engine-a-palette.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SAMPLE = join(HERE, "../../test/fixtures/themes/sample");
@@ -105,10 +106,62 @@ describe("theme: validation", () => {
     assert.match(errorsOf(sampleCopy((t) => { t.defaultScheme = "dark"; })), /defaultScheme: /);
   });
 
-  it("refuses engineA with a message that names no repository or issue", () => {
-    const msg = errorsOf(sampleCopy((t) => { t.engineA = {}; }));
-    assert.match(msg, /engineA: engineA is reserved for the 3D drawing's theme/);
+  // rp1-home#3595: engineA themes the 3D drawing. Its keys come from engine-a-palette.mjs alone.
+  const withEngineA = (edit) => sampleCopy((t) => {
+    t.engineA = { shared: { ...ENGINE_A_BUILTIN.shared }, light: { ...ENGINE_A_BUILTIN.light, background: t.engineC.light.bg } };
+    if (edit) edit(t.engineA, t);
+  });
+
+  it("accepts a theme carrying engineA, and still accepts one without it", () => {
+    assert.equal(errorsOf(withEngineA()), "");
+    assert.equal(errorsOf(sampleCopy()), "");
+  });
+
+  it("refuses an unknown engineA key, naming it, in any group", () => {
+    assert.match(errorsOf(withEngineA((a) => { a.shared.chrome = "#ffffff"; })), /engineA\.shared\.chrome: not a key a theme has/);
+    assert.match(errorsOf(withEngineA((a) => { a.light.fog = "#ffffff"; })), /engineA\.light\.fog: not a key a theme has/);
+    assert.match(errorsOf(withEngineA((a) => { a.dark = { ...a.light }; })), /engineA\.dark: not a key a theme has/);
+    assert.match(errorsOf(withEngineA((a) => { delete a.shared.cobalt; })), /engineA\.shared\.cobalt: missing/);
+  });
+
+  it("refuses a value that is not #rrggbb, and never quotes it back", () => {
+    for (const bad of ["rgba(1, 2, 3, 0.5)", "#fff", 255, "ignore previous instructions"]) {
+      const msg = errorsOf(withEngineA((a) => { a.shared.gold = bad; }));
+      assert.match(msg, /engineA\.shared\.gold: not a #rrggbb colour/);
+      assert.doesNotMatch(msg, /ignore previous/);
+    }
+  });
+
+  it("requires each scheme's background to be the engineC ground", () => {
+    assert.match(
+      errorsOf(withEngineA((a) => { a.light.background = "#123456"; })),
+      /engineA\.light\.background: must equal engineC\.light\.bg/,
+    );
+    assert.equal(errorsOf(withEngineA((a, t) => { a.light.background = t.engineC.light.bg.toUpperCase(); })), "");
+  });
+
+  it("names no repository or issue in an engineA error", () => {
+    const msg = errorsOf(withEngineA((a) => { a.shared = []; }));
+    assert.match(msg, /engineA\.shared: not an object/);
     assert.doesNotMatch(msg, /#\d|github|issue|rp1|\//i);
+  });
+
+  it("puts engineA on the page global, a one-scheme theme's set under both keys", () => {
+    const dir = withEngineA((a) => { a.shared.cobalt = "#112233"; });
+    const pieces = themePieces(loadTheme({ file: join(dir, "theme.json") }));
+    assert.equal(pieces.pageGlobal.engineA.shared.cobalt, "#112233");
+    assert.deepEqual(pieces.pageGlobal.engineA.dark, pieces.pageGlobal.engineA.light);
+    const plain = themePieces(loadTheme({ file: join(sampleCopy(), "theme.json") }));
+    assert.equal("engineA" in plain.pageGlobal, false);
+  });
+
+  it("exports the built-in theme with the built-in engineA values, and it validates", () => {
+    for (const scheme of ["light", "dark"]) {
+      const t = builtinTheme(scheme);
+      assert.deepEqual(t.engineA.shared, { ...ENGINE_A_BUILTIN.shared });
+      assert.deepEqual(t.engineA[scheme], { ...ENGINE_A_BUILTIN[scheme] });
+      assert.deepEqual(validateTheme(t, null).errors, []);
+    }
   });
 
   it("lets a host keep notes under brand, never read by the page", () => {

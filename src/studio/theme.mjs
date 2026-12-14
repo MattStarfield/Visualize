@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { THEME_PALETTES } from "./engine-c.ts";
+import { ENGINE_A_BUILTIN, ENGINE_A_SCHEME_KEYS, ENGINE_A_SHARED_KEYS, isHexColour } from "./engine-a-palette.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -39,6 +40,8 @@ const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const RGBA_RE = /^rgba\( *(\d{1,3}) *, *(\d{1,3}) *, *(\d{1,3}) *, *(\d*\.?\d+) *\)$/;
 const SCHEME_SETS = [["light"], ["dark"], ["light", "dark"]];
 const TOP_KEYS = ["schema", "name", "label", "schemes", "defaultScheme", "fonts", "player", "engineC"];
+// Optional groups: engineA themes the 3D drawing (rp1-home#3595); without it the drawing keeps its built-in look.
+const OPTIONAL_KEYS = ["engineA"];
 // Notes a host keeps about where the values came from. Never read by the page.
 const HOST_KEYS = ["brand"];
 
@@ -209,9 +212,8 @@ function checkFonts(fonts, dir, errors) {
 export function validateTheme(obj, dir) {
   const errors = [];
   if (!isPlain(obj)) return { errors: ["the theme is not a JSON object"], fontBytes: null };
-  if (has(obj, "engineA")) errors.push("engineA: engineA is reserved for the 3D drawing's theme");
   for (const k of Object.keys(obj)) {
-    if (k !== "engineA" && !TOP_KEYS.includes(k) && !HOST_KEYS.includes(k)) errors.push(`${k}: not a key a theme has`);
+    if (!TOP_KEYS.includes(k) && !OPTIONAL_KEYS.includes(k) && !HOST_KEYS.includes(k)) errors.push(`${k}: not a key a theme has`);
   }
   for (const k of TOP_KEYS) if (!has(obj, k)) errors.push(`${k}: missing`);
   for (const k of HOST_KEYS) if (has(obj, k) && !isPlain(obj[k])) errors.push(`${k}: not an object`);
@@ -250,7 +252,38 @@ export function validateTheme(obj, dir) {
     else for (const k of Object.keys(v)) if (k !== "light" && k !== "dark") errors.push(`${group}.${k}: not a scheme`);
     for (const s of ["light", "dark"]) if (has(v, s)) check(v[s], `${group}.${s}`);
   }
+  if (has(obj, "engineA")) checkEngineA(obj.engineA, schemes, obj.engineC, errors);
   return { errors, fontBytes: errors.length ? null : fontBytes };
+}
+
+/**
+ * The 3D drawing's group (rp1-home#3595): {shared, <each scheme>}, its keys from engine-a-palette.mjs (this
+ * validator alone owns the list), every value #rrggbb (three.js drops alpha), and each scheme's background equal to
+ * engineC.<scheme>.bg, because both layers draw on the one canvas. Values are never quoted back.
+ */
+function checkEngineA(v, schemes, engineC, errors) {
+  if (!isPlain(v)) return void errors.push("engineA: not an object");
+  const groups = ["shared", ...(schemes ?? ["light", "dark"])];
+  if (schemes) checkExactKeys(v, groups, "engineA", errors);
+  else for (const k of Object.keys(v)) if (!groups.includes(k)) errors.push(`engineA.${k}: not a key a theme has`);
+  const checkGroup = (g, keys) => {
+    if (!has(v, g)) return;
+    if (!isPlain(v[g])) return void errors.push(`engineA.${g}: not an object`);
+    checkExactKeys(v[g], keys, `engineA.${g}`, errors);
+    for (const k of keys) {
+      if (has(v[g], k) && !isHexColour(v[g][k])) errors.push(`engineA.${g}.${k}: not a #rrggbb colour (the 3D drawing takes no alpha)`);
+    }
+  };
+  checkGroup("shared", ENGINE_A_SHARED_KEYS);
+  for (const s of ["light", "dark"]) {
+    if (!has(v, s)) continue;
+    checkGroup(s, ENGINE_A_SCHEME_KEYS);
+    const bg = isPlain(engineC) && isPlain(engineC[s]) ? engineC[s].bg : null;
+    const own = isPlain(v[s]) ? v[s].background : null;
+    if (isHexColour(own) && typeof bg === "string" && own.toLowerCase() !== bg.toLowerCase()) {
+      errors.push(`engineA.${s}.background: must equal engineC.${s}.bg (the canvas both layers share)`);
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -323,8 +356,8 @@ function cssRule(theme, selectors, scheme) {
  *  - css: one rule per selector list of director.css, in its order, each setting every colour property, the canvas,
  *    --sans, --mono and color-scheme. A one-scheme theme writes its scheme into both lists. No @font-face.
  *  - font: {sansBytes, dropMono} for the page's face rules.
- *  - pageGlobal: {schemes, engineC: {light, dark}}, for globalThis.STUDIO_THEME (a one-scheme theme's one set is
- *    under both keys).
+ *  - pageGlobal: {schemes, engineC: {light, dark}, engineA?: {shared, light, dark}}, for globalThis.STUDIO_THEME (a
+ *    one-scheme theme's one set is under both keys).
  *  - config: {name, label, schemes, defaultScheme, sha256}, for the page's config.
  */
 export function themePieces(theme) {
@@ -335,7 +368,14 @@ export function themePieces(theme) {
     defaultScheme: theme.defaultScheme,
     css: `${cssRule(theme, LIGHT_SELECTORS, light)}\n\n${cssRule(theme, DARK_SELECTORS, dark)}\n`,
     font: { sansBytes: theme.fontBytes ?? null, dropMono: theme.fonts.mono === "system" },
-    pageGlobal: { schemes: [...theme.schemes], engineC: { light: theme.engineC[light], dark: theme.engineC[dark] } },
+    pageGlobal: {
+      schemes: [...theme.schemes],
+      engineC: { light: theme.engineC[light], dark: theme.engineC[dark] },
+      // A one-scheme theme's one set goes under both keys, as engineC's does.
+      ...(theme.engineA
+        ? { engineA: { shared: theme.engineA.shared, light: theme.engineA[light], dark: theme.engineA[dark] } }
+        : {}),
+    },
     config: { name: theme.name, label: theme.label, schemes: [...theme.schemes], defaultScheme: theme.defaultScheme, sha256: theme.sha256 },
   };
 }
@@ -412,6 +452,7 @@ export function builtinTheme(scheme) {
     fonts: { sans: null, mono: null },
     player: { [s]: player },
     engineC: { [s]: structuredClone(THEME_PALETTES[s]) },
+    engineA: { shared: { ...ENGINE_A_BUILTIN.shared }, [s]: { ...ENGINE_A_BUILTIN[s] } },
   };
 }
 

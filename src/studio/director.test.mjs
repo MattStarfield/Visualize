@@ -1201,7 +1201,8 @@ test("a two-scheme theme and an unthemed page still switch schemes", async () =>
   const { builtinTheme } = await import("./theme.mjs");
   const light = builtinTheme("light");
   const two = { ...light, name: "test-two", label: "Test two", schemes: ["light", "dark"],
-    player: { ...light.player, ...builtinTheme("dark").player }, engineC: { ...light.engineC, ...builtinTheme("dark").engineC } };
+    player: { ...light.player, ...builtinTheme("dark").player }, engineC: { ...light.engineC, ...builtinTheme("dark").engineC },
+    engineA: { ...light.engineA, ...builtinTheme("dark").engineA } };
   for (const spec of [{ ...sampleSpec(), theme: two }, sampleSpec()]) {
     const html = studioPage(spec);
     assert.ok(html.includes('id="sd-theme-btn"'), "two schemes keep the theme button");

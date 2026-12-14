@@ -1,36 +1,106 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import {
+  ENGINE_A_BUILTIN,
+  ENGINE_A_DERIVATIONS,
+  ENGINE_A_FIXED,
+  hexToNumber,
+  resolveEngineAPalette,
+  type EngineAPalette,
+  type EngineASchemeKey,
+  type EngineASharedKey,
+} from "./engine-a-palette.mjs";
 
 /* -------------------------------------------------------------------------- */
 /*  Color Lock & Material Tokens                                              */
 /* -------------------------------------------------------------------------- */
 
-export const MONOCHROME_TOKENS = {
-  clayLight: 0xf1f0ea,
-  clayMid: 0xd6d4cc,
-  clayDark: 0x9b9991,
-  graphite: 0x4b4e54,
-} as const;
+// The built-in values (engine-a-palette.mjs). A page theme's engineA group overrides them at draw time through
+// paletteForA; these exports stay the built-in look for code that reads them directly.
+const builtinShared = (k: EngineASharedKey): number => hexToNumber(ENGINE_A_BUILTIN.shared[k]);
 
-export const ACCENT_TOKENS = {
-  orange: 0xe05a1e,
-  cobalt: 0x2563eb,
-  ember: 0xef4444,
-  teal: 0x0d9488,
-  gold: 0xd69624,
-} as const;
+export const MONOCHROME_TOKENS = Object.freeze({
+  clayLight: builtinShared("clayLight"),
+  clayMid: builtinShared("clayMid"),
+  clayDark: builtinShared("clayDark"),
+  graphite: builtinShared("graphite"),
+});
+
+export const ACCENT_TOKENS = Object.freeze({
+  orange: builtinShared("orange"),
+  cobalt: builtinShared("cobalt"),
+  ember: builtinShared("ember"),
+  teal: builtinShared("teal"),
+  gold: builtinShared("gold"),
+});
 
 export type MonochromeKey = keyof typeof MONOCHROME_TOKENS;
 export type AccentKey = keyof typeof ACCENT_TOKENS;
 export type StudioTheme = "light" | "dark";
 
-export const ARCHITECTURAL_EDGE_COLOR = 0x2d3036;
+export const ARCHITECTURAL_EDGE_COLOR = builtinShared("edge");
 export const ARCHITECTURAL_EDGE_OPACITY = 0.42;
 export const ARCHITECTURAL_EDGE_DIM_OPACITY = 0.18;
 export const ARCHITECTURAL_EDGE_FOCUS_OPACITY = 0.62;
 
 const DEG2RAD = Math.PI / 180;
+
+/* -------------------------------------------------------------------------- */
+/*  Palette from the page theme (rp1-home#3595)                                */
+/* -------------------------------------------------------------------------- */
+
+let paletteCache: { source: unknown; resolved: EngineAPalette } | null = null;
+
+/**
+ * The page's resolved Engine A palette: the built-ins with STUDIO_THEME.engineA merged over them (a one-scheme
+ * theme carries its one set under both scheme keys). Published as __STUDIO_ENGINE_A_PALETTE for the palette check.
+ */
+export function resolvedPaletteA(): EngineAPalette {
+  const source = (globalThis as { STUDIO_THEME?: { engineA?: unknown } }).STUDIO_THEME?.engineA ?? null;
+  if (paletteCache && paletteCache.source === source) return paletteCache.resolved;
+  const resolved = resolveEngineAPalette(source);
+  paletteCache = { source, resolved };
+  (globalThis as { __STUDIO_ENGINE_A_PALETTE?: unknown }).__STUDIO_ENGINE_A_PALETTE = resolved;
+  return resolved;
+}
+
+/** One scheme's palette as numbers (0xrrggbb): the shared keys and that scheme's keys. Never the built-in export. */
+export function paletteForA(scheme: StudioTheme): Record<EngineASharedKey | EngineASchemeKey, number> {
+  const r = resolvedPaletteA();
+  const out = {} as Record<EngineASharedKey | EngineASchemeKey, number>;
+  for (const [k, v] of Object.entries(r.shared)) out[k as EngineASharedKey] = hexToNumber(v);
+  for (const [k, v] of Object.entries(r[scheme === "dark" ? "dark" : "light"])) out[k as EngineASchemeKey] = hexToNumber(v);
+  return out;
+}
+
+/** A shared palette colour as a number. */
+function sharedHex(k: EngineASharedKey): number {
+  return hexToNumber(resolvedPaletteA().shared[k]);
+}
+
+/** A structure tone's colour under the page theme. */
+export function toneColour(tone: MonochromeKey): number {
+  return sharedHex(tone);
+}
+
+/** An accent's colour under the page theme. */
+export function accentColour(accent: AccentKey): number {
+  return sharedHex(accent);
+}
+
+/** A fixed (never themed) colour: the neutral white multiplier, or black for no emission. */
+const NEUTRAL_WHITE = hexToNumber(ENGINE_A_FIXED.neutral);
+const EMISSION_OFF = hexToNumber(ENGINE_A_FIXED.off);
+
+/**
+ * A colour for a shader uniform that replaced a GLSL literal: the palette's #rrggbb taken as raw channel values,
+ * with no sRGB decoding, so the shader sees the same numbers the literal gave it.
+ */
+function rawUniformColour(k: EngineASharedKey): THREE.Color {
+  const n = sharedHex(k);
+  return new THREE.Color().setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, THREE.LinearSRGBColorSpace);
+}
 
 export interface ClayMaterialOptions {
   roughness?: number;
@@ -49,7 +119,7 @@ export function createClayMaterial(
   const isGraphite = tone === "graphite";
   const roughness = opts.roughness ?? (isGraphite ? 0.56 : 0.78);
   const metalness = opts.metalness ?? (isGraphite ? 0.22 : 0.06);
-  const hex = MONOCHROME_TOKENS[tone];
+  const hex = toneColour(tone);
 
   const mat = new THREE.MeshStandardMaterial({
     color: hex,
@@ -80,7 +150,7 @@ export function addArchitecturalEdges(
   const edgeGeo = new THREE.EdgesGeometry(mesh.geometry, thresholdDeg);
   const baseOpacity = opts.opacity ?? ARCHITECTURAL_EDGE_OPACITY;
   const lineMat = new THREE.LineBasicMaterial({
-    color: opts.color ?? ARCHITECTURAL_EDGE_COLOR,
+    color: opts.color ?? sharedHex("edge"),
     transparent: true,
     opacity: baseOpacity,
     depthWrite: false,
@@ -1073,6 +1143,9 @@ export function combustorRing(opts: CombustorRingOptions): THREE.Group {
     uniform float uPhase;
     uniform float uIntensity;
     uniform float uOpacity;
+    uniform vec3 uFlameCore;
+    uniform vec3 uFlameMid;
+    uniform vec3 uFlameTail;
     void main() {
       float axial = clamp(vUv.y, 0.0, 1.0);
       vec3 n = normalize(vNormalView);
@@ -1082,9 +1155,9 @@ export function combustorRing(opts: CombustorRingOptions): THREE.Group {
       float wisp2 = 0.85 + 0.15 * cos(axial * 11.0 - uTime * 9.0 + uPhase * 2.1);
 
       // Physical jet-fuel flame thermal gradient: incandescent gold-white -> vivid jet amber -> deep crimson-ember tail
-      vec3 cWhiteGold = vec3(1.0, 0.94, 0.72);
-      vec3 cAmber = vec3(1.0, 0.44, 0.06);
-      vec3 cEmber = vec3(0.88, 0.16, 0.04);
+      vec3 cWhiteGold = uFlameCore;
+      vec3 cAmber = uFlameMid;
+      vec3 cEmber = uFlameTail;
       vec3 col = mix(cWhiteGold, cAmber, smoothstep(0.05, 0.36, axial));
       col = mix(col, cEmber, smoothstep(0.36, 0.88, axial));
       // Incandescent heart only right at injector core center
@@ -1119,6 +1192,9 @@ export function combustorRing(opts: CombustorRingOptions): THREE.Group {
         uPhase: { value: i * 1.37 },
         uIntensity: { value: 1.0 },
         uOpacity: { value: 0.92 },
+        uFlameCore: { value: rawUniformColour("flameCore") },
+        uFlameMid: { value: rawUniformColour("flameMid") },
+        uFlameTail: { value: rawUniformColour("flameTail") },
       },
       transparent: true,
       depthWrite: false,
@@ -1167,7 +1243,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
   const shadowGeo = new THREE.PlaneGeometry(planeSize, planeSize);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.ShadowMaterial({
-    color: 0x1a1c20,
+    color: paletteForA("light").shadow,
     opacity: 0.04,
     depthWrite: false,
   });
@@ -1182,7 +1258,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
   contactGeo.rotateX(-Math.PI / 2);
   const contactMat = new THREE.ShaderMaterial({
     uniforms: {
-      uColor: { value: new THREE.Color(0x181a1f) },
+      uColor: { value: new THREE.Color(paletteForA("light").contact) },
       uOpacity: { value: 0.2 },
     },
     vertexShader: /* glsl */ `
@@ -1228,7 +1304,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
   }
   const ringGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
   const ringMat = new THREE.LineBasicMaterial({
-    color: ARCHITECTURAL_EDGE_COLOR,
+    color: sharedHex("edge"),
     transparent: true,
     opacity: 0.09,
     depthWrite: false,
@@ -1287,7 +1363,7 @@ interface FlowParticleState {
 }
 
 function resolveAccentHex(color: AccentKey | number): number {
-  return typeof color === "number" ? color : ACCENT_TOKENS[color];
+  return typeof color === "number" ? color : accentColour(color);
 }
 
 /**
@@ -1474,6 +1550,7 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
     uniform vec3 uColorStart;
     uniform vec3 uColorMid;
     uniform vec3 uColorEnd;
+    uniform vec3 uHighlight;
     uniform float uMidStop;
     void main() {
       float t = clamp(vUv.x, 0.0, 1.0);
@@ -1496,7 +1573,7 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
       vec3 col = mix(uColorStart, uColorMid, s1);
       col = mix(col, uColorEnd, s2);
       // Subtle luminous filament highlight right down the center of the air wisp
-      col = mix(col, vec3(1.0), pow(radial, 2.8) * 0.24 * streak);
+      col = mix(col, uHighlight, pow(radial, 2.8) * 0.24 * streak);
 
       float alpha = radial * endFade * flowPattern * uOpacity;
       if (alpha < 0.008) discard;
@@ -1514,6 +1591,7 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
       uColorStart: { value: cStart.clone() },
       uColorMid: { value: cMid.clone() },
       uColorEnd: { value: cEnd.clone() },
+      uHighlight: { value: rawUniformColour("ribbonHighlight") },
       uMidStop: { value: midStop },
     },
     transparent: true,
@@ -1554,7 +1632,7 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
 
   const particleBaseOpacity = Math.min(0.76, baseOpacity * 1.65 + 0.16);
   const particleMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
+    color: NEUTRAL_WHITE,
     transparent: true,
     opacity: particleBaseOpacity,
     depthWrite: false,
@@ -2063,7 +2141,7 @@ export function glassVessel(opts: GlassVesselOptions): THREE.Group {
   const geo = buildGlassVesselGeometry(opts);
 
   const mat = new THREE.MeshStandardMaterial({
-    color: opts.color ?? 0xeef3f6,
+    color: opts.color ?? sharedHex("glass"),
     roughness: 0.18,
     metalness: 0.08,
     transparent: true,
@@ -2074,7 +2152,7 @@ export function glassVessel(opts: GlassVesselOptions): THREE.Group {
     polygonOffsetUnits: 1,
   });
   mat.userData.isGlass = true;
-  mat.userData.baseColorHex = opts.color ?? 0xeef3f6;
+  mat.userData.baseColorHex = opts.color ?? sharedHex("glass");
   mat.userData.baseOpacity = opacity;
   mat.userData.baseTransparent = true;
 
@@ -2313,7 +2391,12 @@ export function liquidVolume(opts: LiquidVolumeOptions): THREE.Group {
     8,
     false,
   );
-  const meniscusColor = new THREE.Color(baseHex).lerp(new THREE.Color(0xffffff), 0.45);
+  // The meniscus derivation (engine-a-palette.mjs ENGINE_A_DERIVATIONS): the base lifted toward white, in three's
+  // linear working space as before; liftTowardWhite reproduces it for the palette check.
+  const meniscusColor = new THREE.Color(baseHex).lerp(
+    new THREE.Color(NEUTRAL_WHITE),
+    ENGINE_A_DERIVATIONS.meniscus.amount,
+  );
   const meniscusMat = new THREE.MeshStandardMaterial({
     color: meniscusColor,
     emissive: meniscusColor,
@@ -2849,7 +2932,7 @@ export function airVolume(opts: AirVolumeOptions): AirVolumeHandle {
   const rOuterEnd = Math.max(rInnerEnd + 0.04, opts.rOuterEnd ?? rOuter);
   const intakeFlare = opts.intakeFlare ?? (rOuter - rInner) * 0.28;
   const baseHex = resolveAccentHex(opts.color ?? "cobalt");
-  const secHex = resolveAccentHex(opts.secondaryColor ?? 0x7dd3fc);
+  const secHex = resolveAccentHex(opts.secondaryColor ?? sharedHex("airSecondary"));
   const baseOpacity = opts.opacity ?? 0.34;
   const baseSpeed = opts.speed ?? 0.72;
   const swirlStrength = opts.swirl ?? 0.85;
@@ -3313,6 +3396,10 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
     uniform float uIsCore;
     uniform float uMachFreq;
     uniform float uDarkMode;
+    uniform vec3 uPlumeCore;
+    uniform vec3 uPlumeHot;
+    uniform vec3 uPlumeMid;
+    uniform vec3 uPlumeTail;
 
     float hash3(vec3 p) {
       p = fract(p * 0.3183099 + vec3(0.13, 0.19, 0.29));
@@ -3371,10 +3458,10 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
       float shock = diamondWave * diamondEnv * clamp(uIntensity * 0.72, 0.15, 1.35);
 
       // Vivid fiery thermal palette: incandescent white-gold -> scorching orange -> deep crimson red
-      vec3 cWhite = vec3(1.0, 0.96, 0.80);
-      vec3 cOrange = vec3(1.0, 0.42, 0.06);
-      vec3 cCrimson = vec3(0.86, 0.12, 0.05);
-      vec3 cDarkRed = vec3(0.58, 0.07, 0.04);
+      vec3 cWhite = uPlumeCore;
+      vec3 cOrange = uPlumeHot;
+      vec3 cCrimson = uPlumeMid;
+      vec3 cDarkRed = uPlumeTail;
 
       vec3 outerCol = mix(cOrange, cCrimson, smoothstep(0.06, 0.52, t));
       outerCol = mix(outerCol, cDarkRed, smoothstep(0.55, 0.96, t));
@@ -3410,6 +3497,10 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
       uMachFreq: { value: machFreq },
       uDarkMode: { value: 0 },
       uFlutter: { value: rStart * 0.14 },
+      uPlumeCore: { value: rawUniformColour("plumeCore") },
+      uPlumeHot: { value: rawUniformColour("plumeHot") },
+      uPlumeMid: { value: rawUniformColour("plumeMid") },
+      uPlumeTail: { value: rawUniformColour("plumeTail") },
     },
     transparent: true,
     depthWrite: false,
@@ -3435,6 +3526,10 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
       uMachFreq: { value: machFreq },
       uDarkMode: { value: 0 },
       uFlutter: { value: rStart * 0.06 },
+      uPlumeCore: { value: rawUniformColour("plumeCore") },
+      uPlumeHot: { value: rawUniformColour("plumeHot") },
+      uPlumeMid: { value: rawUniformColour("plumeMid") },
+      uPlumeTail: { value: rawUniformColour("plumeTail") },
     },
     transparent: true,
     depthWrite: false,
@@ -3453,7 +3548,7 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
   sparkGeo.scale(3.8, 0.38, 0.38); // subtle kinetic velocity ember along +X
 
   const sparkMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
+    color: NEUTRAL_WHITE,
     transparent: true,
     opacity: 0.68,
     depthWrite: false,
@@ -3491,9 +3586,9 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
   const scaleVec = new THREE.Vector3();
   const mat4 = new THREE.Matrix4();
   const sparkColor = new THREE.Color();
-  const cHot = new THREE.Color(0xfff1c2);
-  const cMid = new THREE.Color(0xff5e14);
-  const cTail = new THREE.Color(0xdc2626);
+  const cHot = new THREE.Color(sharedHex("sparkHot"));
+  const cMid = new THREE.Color(sharedHex("sparkMid"));
+  const cTail = new THREE.Color(sharedHex("sparkTail"));
   let simTime = 0;
 
   const update = (dt: number, updateOpts: JetPlumeUpdateOptions = {}): void => {
@@ -4053,7 +4148,8 @@ export function createStudioStage(
   roomEnv.dispose();
 
   // Four-Point Architectural Museum Lighting Rig
-  const keyLight = new THREE.DirectionalLight(0xfff6ea, 1.85);
+  const startPalette = paletteForA(currentTheme);
+  const keyLight = new THREE.DirectionalLight(startPalette.keyLight, 1.85);
   keyLight.position.set(7.5, 11.5, 8.5);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
@@ -4067,15 +4163,15 @@ export function createStudioStage(
   keyLight.shadow.camera.bottom = -8.5;
   scene.add(keyLight);
 
-  const fillLight = new THREE.DirectionalLight(0xdce8ff, 0.75);
+  const fillLight = new THREE.DirectionalLight(startPalette.fillLight, 0.75);
   fillLight.position.set(-9, 5.5, 6);
   scene.add(fillLight);
 
-  const rimLight = new THREE.DirectionalLight(0xfff2e2, 0.55);
+  const rimLight = new THREE.DirectionalLight(startPalette.rimLight, 0.55);
   rimLight.position.set(-4, 7.5, -10.5);
   scene.add(rimLight);
 
-  const hemiLight = new THREE.HemisphereLight(0xf8f7f2, 0xc8c5bc, 0.68);
+  const hemiLight = new THREE.HemisphereLight(startPalette.hemiSky, startPalette.hemiGround, 0.68);
   scene.add(hemiLight);
 
   // Orthographic Studio Camera
@@ -4142,30 +4238,31 @@ export function createStudioStage(
   // Scratch colors & vectors (avoid allocations per frame)
   const tmpColor = new THREE.Color();
   const accentColor = new THREE.Color();
-  const dimTargetLight = new THREE.Color(0xe6e4dc);
-  const dimTargetDark = new THREE.Color(0x6b6f78);
-  const blackColor = new THREE.Color(0x000000);
+  const dimTargetLight = new THREE.Color(paletteForA("light").dimTarget);
+  const dimTargetDark = new THREE.Color(paletteForA("dark").dimTarget);
+  const blackColor = new THREE.Color(EMISSION_OFF);
 
   const applyThemeToScene = (theme: StudioTheme): void => {
     currentTheme = theme;
     markMoving();
+    const pal = paletteForA(theme);
     if (theme === "dark") {
-      scene.background = new THREE.Color(0x111317);
+      scene.background = new THREE.Color(pal.background);
       scene.environmentIntensity = 0.55;
       keyLight.intensity = 2.15;
       fillLight.intensity = 0.62;
       rimLight.intensity = 1.05;
-      hemiLight.color.setHex(0xd8dde8);
-      hemiLight.groundColor.setHex(0x1e222b);
+      hemiLight.color.setHex(pal.hemiSky);
+      hemiLight.groundColor.setHex(pal.hemiGround);
       hemiLight.intensity = 0.42;
     } else {
-      scene.background = new THREE.Color(0xf6f5f0);
+      scene.background = new THREE.Color(pal.background);
       scene.environmentIntensity = 0.72;
       keyLight.intensity = 1.85;
       fillLight.intensity = 0.75;
       rimLight.intensity = 0.52;
-      hemiLight.color.setHex(0xf8f7f2);
-      hemiLight.groundColor.setHex(0xc8c5bc);
+      hemiLight.color.setHex(pal.hemiSky);
+      hemiLight.groundColor.setHex(pal.hemiGround);
       hemiLight.intensity = 0.68;
     }
 
@@ -4186,18 +4283,16 @@ export function createStudioStage(
           | undefined;
         if (shadowMat) {
           shadowMat.opacity = theme === "dark" ? 0.12 : 0.04;
-          shadowMat.color.setHex(theme === "dark" ? 0x050608 : 0x181a1f);
+          shadowMat.color.setHex(pal.shadow);
         }
         if (contactMat && contactMat.uniforms) {
           const uColor = contactMat.uniforms.uColor as { value: THREE.Color } | undefined;
           const uOpacity = contactMat.uniforms.uOpacity as { value: number } | undefined;
-          if (uColor) uColor.value.setHex(theme === "dark" ? 0x040507 : 0x181a1f);
+          if (uColor) uColor.value.setHex(pal.contact);
           if (uOpacity) uOpacity.value = theme === "dark" ? 0.44 : 0.2;
         }
         if (ringMat) {
-          ringMat.color.setHex(
-            theme === "dark" ? 0xffffff : ARCHITECTURAL_EDGE_COLOR,
-          );
+          ringMat.color.setHex(pal.ring);
           ringMat.opacity = theme === "dark" ? 0.12 : 0.09;
         }
       }
@@ -4365,7 +4460,7 @@ export function createStudioStage(
       wasRevealing: false,
       focusWeight: 0,
       dimWeight: 0,
-      targetAccentHex: ACCENT_TOKENS[accent],
+      targetAccentHex: accentColour(accent),
     };
 
     parts.set(id, entry);
@@ -4393,7 +4488,7 @@ export function createStudioStage(
     for (const part of parts.values()) {
       const override = focusAccentOverrides[part.id];
       const accentKey = override ?? part.accent;
-      part.targetAccentHex = ACCENT_TOKENS[accentKey];
+      part.targetAccentHex = accentColour(accentKey);
     }
   };
 

@@ -40,6 +40,16 @@ import {
   type CameraTransition,
 } from "./engine-a.ts";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  ENGINE_A_BUILTIN,
+  ENGINE_A_SCHEME_KEYS,
+  ENGINE_A_SHARED_KEYS,
+  liftTowardWhite,
+  resolveEngineAPalette,
+} from "./engine-a-palette.mjs";
+import { paletteForA, resolvedPaletteA, toneColour, accentColour } from "./engine-a.ts";
 
 function assertGeometryClean(geo: THREE.BufferGeometry, label: string): void {
   const pos = geo.getAttribute("position");
@@ -894,5 +904,77 @@ describe("Engine A — upright fit (rp1-home#3595, M-D1)", () => {
     close(cameraExtents(fs, 1.6 - 1e-12), cameraExtents(fs, 1.6), 1e-9);
     const own = cameraExtents(fs, 1.0, 2.0);
     assert.ok(Math.abs(own.right - own.left - fs * 2.0) < 1e-12);
+  });
+});
+
+describe("Engine A — palette from the theme (rp1-home#3595, M-D2)", () => {
+  const withTheme = <T,>(engineA: unknown, fn: () => T): T => {
+    const g = globalThis as { STUDIO_THEME?: unknown };
+    const saved = g.STUDIO_THEME;
+    g.STUDIO_THEME = engineA === undefined ? undefined : { schemes: ["light", "dark"], engineA };
+    try {
+      return fn();
+    } finally {
+      g.STUDIO_THEME = saved;
+    }
+  };
+
+  it("keeps today's colours with no theme, and never changes the exported tokens", () => {
+    const before = { ...MONOCHROME_TOKENS, ...ACCENT_TOKENS };
+    withTheme(undefined, () => {
+      const light = paletteForA("light");
+      for (const k of ENGINE_A_SHARED_KEYS) assert.equal(light[k], parseInt(ENGINE_A_BUILTIN.shared[k].slice(1), 16), k);
+      for (const k of ENGINE_A_SCHEME_KEYS) assert.equal(light[k], parseInt(ENGINE_A_BUILTIN.light[k].slice(1), 16), k);
+      assert.equal(paletteForA("dark").background, 0x111317);
+      assert.equal(toneColour("clayLight"), 0xf1f0ea);
+      assert.equal(accentColour("cobalt"), 0x2563eb);
+    });
+    withTheme({ shared: { cobalt: "#123456" } }, () => assert.equal(accentColour("cobalt"), 0x123456));
+    assert.deepEqual({ ...MONOCHROME_TOKENS, ...ACCENT_TOKENS }, before);
+    assert.equal(ENGINE_A_BUILTIN.shared.cobalt, "#2563eb", "the built-in export is never mutated");
+  });
+
+  it("merges a theme's engineA over the built-ins and publishes the resolved palette", () => {
+    withTheme({ shared: { clayLight: "#AABBCC" }, light: { background: "#010203" }, dark: { background: "#040506" } }, () => {
+      assert.equal(toneColour("clayLight"), 0xaabbcc);
+      assert.equal(paletteForA("light").background, 0x010203);
+      assert.equal(paletteForA("dark").background, 0x040506);
+      assert.equal(paletteForA("light").clayMid, 0xd6d4cc, "an unset key keeps its built-in value");
+      const published = (globalThis as { __STUDIO_ENGINE_A_PALETTE?: { shared: Record<string, string> } }).__STUDIO_ENGINE_A_PALETTE;
+      assert.equal(published?.shared.clayLight, "#aabbcc");
+      assert.equal(resolvedPaletteA().shared.clayLight, "#aabbcc");
+    });
+  });
+
+  it("resolves a one-scheme theme's set under both schemes", () => {
+    const one = { ...ENGINE_A_BUILTIN.dark, background: "#222222" };
+    const r = resolveEngineAPalette({ shared: {}, light: one, dark: one });
+    assert.equal(r.light.background, "#222222");
+    assert.deepEqual(r.light, r.dark);
+  });
+
+  it("ignores a malformed value or key instead of drawing black", () => {
+    const r = resolveEngineAPalette({ shared: { gold: "rgba(1,2,3,0.5)", cobalt: 7, chrome: "#ffffff" }, light: "x" });
+    assert.equal(r.shared.gold, ENGINE_A_BUILTIN.shared.gold);
+    assert.equal(r.shared.cobalt, ENGINE_A_BUILTIN.shared.cobalt);
+    assert.equal("chrome" in r.shared, false);
+    assert.deepEqual(r.light, { ...ENGINE_A_BUILTIN.light });
+  });
+
+  it("derives the meniscus exactly as three.js lifts a colour toward white", () => {
+    for (const hex of ["#2563eb", "#0d9488", "#f1f0ea", "#000000", "#7dd3fc"]) {
+      const viaThree = `#${new THREE.Color(parseInt(hex.slice(1), 16)).lerp(new THREE.Color(0xffffff), 0.45).getHexString()}`;
+      assert.equal(liftTowardWhite(hex, 0.45), viaThree, hex);
+    }
+  });
+
+  it("leaves no colour literal in the engine: no 0x or # colour, no GLSL vec3 colour constant", () => {
+    const src = readFileSync(fileURLToPath(new URL("./engine-a.ts", import.meta.url)), "utf8");
+    const code = src.split("\n").filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n");
+    assert.deepEqual(code.match(/0x[0-9a-fA-F]{6}\b/g) ?? [], []);
+    assert.deepEqual(code.match(/["'`]#[0-9a-fA-F]{6}["'`]/g) ?? [], []);
+    // A colour constant in GLSL is a vec3 of three float literals assigned to a colour, or a mix toward one.
+    assert.deepEqual(code.match(/vec3\s+c[A-Z]\w*\s*=\s*vec3\(/g) ?? [], []);
+    assert.deepEqual(code.match(/mix\(\s*\w+\s*,\s*vec3\(\s*[0-9.]+\s*\)/g) ?? [], []);
   });
 });
