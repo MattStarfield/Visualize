@@ -403,9 +403,11 @@ export function checkTextFloor(labels, min = 8) {
 }
 
 /** The one-line hint a phone shows: which way to hold the phone for the larger diagram. */
-export function expectedPhoneHint(phoneView, orientation) {
+export function expectedPhoneHint(phoneView, orientation, engine = "C") {
   if (orientation === "landscape" && phoneView) return "Turn your phone upright for a larger diagram";
   if (orientation === "portrait" && !phoneView) {
+    // A 3D page keeps the model's full width upright (rp1-home#3595, M-D1).
+    if (engine === "A") return "Pinch to zoom; turn sideways for a larger view";
     return "Made for a larger screen: turn your phone sideways or pinch to zoom";
   }
   return "Pinch to zoom, drag to move";
@@ -871,9 +873,9 @@ async function auditSwipe(page, vp, stepCount) {
   return failures;
 }
 
-async function auditPhoneHint(page, vp, phoneView) {
+async function auditPhoneHint(page, vp, phoneView, engine) {
   const orientation = vp.height >= vp.width ? "portrait" : "landscape";
-  const expected = expectedPhoneHint(phoneView, orientation);
+  const expected = expectedPhoneHint(phoneView, orientation, engine);
   const hint = await page.evaluate(() => {
     const el = document.getElementById("sd-phone-hint");
     return { shown: Boolean(window.__studioQaBox(el)), text: el ? el.textContent.trim() : null };
@@ -1710,7 +1712,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     }
 
     if (vp.phone) {
-      failures.push(...(await auditPhoneHint(page, vp, phoneView)));
+      failures.push(...(await auditPhoneHint(page, vp, phoneView, engine)));
       failures.push(...(await auditSwipe(page, vp, stepCount)));
       await page.evaluate(() => window.__studio.seekStep(0));
       await settleFrames(page, 3);

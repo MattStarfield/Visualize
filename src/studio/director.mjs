@@ -347,6 +347,10 @@ function directorRuntime(CONFIG, externalSimModel) {
   // Engine A's settle signal for diagnostics() (rp1-home#3595). Engine A publishes its hooks on a page
   // global, never through the lesson's controller, so every lesson has them: true or false from the
   // stage, null for Engine C or when no stage published hooks.
+  // The mounted scene's engine: its own engineKind, else the DOM (Engine C draws svg.ec-svg).
+  const sceneEngineKind = () => controller?.engineKind ?? (document.querySelector?.(".ec-svg") ? "C" : "A");
+  // Known only once a scene mounted; before that (or after a failed mount) the page reads as 2D.
+  const sceneIs3D = () => controller != null && sceneEngineKind() !== "C";
   const engineASettled = (engineKind) => {
     if (engineKind === "C") return null;
     const hooks = globalThis.__STUDIO_ENGINE_A;
@@ -532,7 +536,10 @@ function directorRuntime(CONFIG, externalSimModel) {
     if (state.layout === "landscape-phone" && CONFIG.phoneView) {
       text = "Turn your phone upright for a larger diagram";
     } else if (state.layout === "portrait-phone" && !CONFIG.phoneView) {
-      text = "Made for a larger screen: turn your phone sideways or pinch to zoom";
+      // A 3D (Engine A) scene fits an upright phone by keeping its full width (rp1-home#3595, M-D1).
+      text = sceneIs3D()
+        ? "Pinch to zoom; turn sideways for a larger view"
+        : "Made for a larger screen: turn your phone sideways or pinch to zoom";
     }
     phoneHintEl.textContent = text;
   }
@@ -1640,6 +1647,9 @@ function directorRuntime(CONFIG, externalSimModel) {
     }
   }
 
+  // The hint chosen before the mount did not know the engine; choose it again now.
+  updatePhoneHint();
+
   // Apply initial step & theme to mounted scene
   if (controller?.setTheme) {
     try {
@@ -1722,7 +1732,7 @@ function directorRuntime(CONFIG, externalSimModel) {
       return out;
     },
     diagnostics: () => {
-      const engineKind = controller?.engineKind ?? (document.querySelector?.(".ec-svg") ? "C" : "A");
+      const engineKind = sceneEngineKind();
       return {
         engineKind,
         // True only once a scene's mount() returned a controller (a failed mount leaves it null).

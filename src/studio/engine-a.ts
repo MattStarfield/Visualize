@@ -3733,6 +3733,8 @@ export interface CameraPresetConfig {
 export interface StudioStageOptions {
   theme?: StudioTheme;
   frustumSize?: number;
+  /** The band shape a lesson is framed for; a narrower band keeps this width (rp1-home#3595). */
+  designAspect?: number;
   cameraPresets?: Record<string, CameraPresetConfig>;
   initialCamera?: string;
   pixelRatioCap?: number;
@@ -3982,6 +3984,27 @@ export function nextStableFrames(stable: number, motionPx: number, fadesAtRest: 
   return motionPx < SETTLE_MOTION_PX && fadesAtRest ? stable + 1 : 0;
 }
 
+// ---- Upright fit (rp1-home#3595, Matt's M-D1 "fit-width-upright") -------------------------------
+/** The band shape lessons are framed for: the desktop bands (1440x900, 1280x800) are exactly 1.6. */
+export const DESIGN_ASPECT = 1.6;
+
+/**
+ * The orthographic camera's extents for a band of this aspect. At or above the design aspect the
+ * vertical extent is frustumSize, as before. Narrower (an upright phone), the horizontal extent stays
+ * at frustumSize x designAspect and the vertical extent grows, so the model keeps its full desktop
+ * width. Both rules agree at the design aspect, so desktop pictures are unchanged.
+ */
+export function cameraExtents(
+  frustumSize: number,
+  aspect: number,
+  designAspect: number = DESIGN_ASPECT,
+): { left: number; right: number; top: number; bottom: number } {
+  const wide = aspect >= designAspect;
+  const halfW = wide ? (frustumSize * aspect) / 2 : (frustumSize * designAspect) / 2;
+  const halfH = wide ? frustumSize / 2 : (frustumSize * designAspect) / aspect / 2;
+  return { left: -halfW, right: halfW, top: halfH, bottom: -halfH };
+}
+
 /** The hooks a stage publishes on the page, for the check gate (never through a lesson's controller). */
 export interface EngineAPageHooks {
   mounted: true;
@@ -3993,6 +4016,7 @@ export function createStudioStage(
   opts: StudioStageOptions = {},
 ): StudioStage {
   const frustumSize = opts.frustumSize ?? 7.5;
+  const designAspect = opts.designAspect ?? DESIGN_ASPECT;
   const pixelRatioCap = opts.pixelRatioCap ?? 2;
   let currentTheme: StudioTheme = opts.theme ?? "light";
 
@@ -4062,12 +4086,12 @@ export function createStudioStage(
   };
 
   const { width: initW, height: initH } = getViewportSize();
-  const initAspect = initW / initH;
+  const initExtents = cameraExtents(frustumSize, initW / initH, designAspect);
   const camera = new THREE.OrthographicCamera(
-    (-frustumSize * initAspect) / 2,
-    (frustumSize * initAspect) / 2,
-    frustumSize / 2,
-    -frustumSize / 2,
+    initExtents.left,
+    initExtents.right,
+    initExtents.top,
+    initExtents.bottom,
     -50,
     120,
   );
@@ -4185,11 +4209,11 @@ export function createStudioStage(
   const resize = (): void => {
     markMoving();
     const { width, height } = getViewportSize();
-    const aspect = width / height;
-    camera.left = (-frustumSize * aspect) / 2;
-    camera.right = (frustumSize * aspect) / 2;
-    camera.top = frustumSize / 2;
-    camera.bottom = -frustumSize / 2;
+    const extents = cameraExtents(frustumSize, width / height, designAspect);
+    camera.left = extents.left;
+    camera.right = extents.right;
+    camera.top = extents.top;
+    camera.bottom = extents.bottom;
     camera.updateProjectionMatrix();
 
     const dpr =

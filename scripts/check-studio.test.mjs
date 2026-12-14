@@ -422,6 +422,10 @@ describe("phone, narration and variant-click checks", () => {
     assert.equal(expectedPhoneHint(false, "portrait"), "Made for a larger screen: turn your phone sideways or pinch to zoom");
     assert.equal(expectedPhoneHint(true, "portrait"), "Pinch to zoom, drag to move");
     assert.equal(expectedPhoneHint(false, "landscape"), "Pinch to zoom, drag to move");
+    // rp1-home#3595 (M-D1): an upright 3D page fits the model's width, so its hint says so.
+    assert.equal(expectedPhoneHint(false, "portrait", "A"), "Pinch to zoom; turn sideways for a larger view");
+    assert.equal(expectedPhoneHint(false, "portrait", "C"), "Made for a larger screen: turn your phone sideways or pinch to zoom");
+    assert.equal(expectedPhoneHint(false, "landscape", "A"), "Pinch to zoom, drag to move");
   });
 
   it("fails a variant click that changes the step's own inputs", () => {

@@ -26,9 +26,11 @@ import {
   projectObjectAnchor,
   shaft,
   spring,
+  DESIGN_ASPECT,
   SETTLE_MOTION_PX,
   SETTLE_STABLE_FRAMES,
   advanceCamera,
+  cameraExtents,
   cameraEase,
   cameraMotionPx,
   clampFrameDt,
@@ -859,5 +861,38 @@ describe("Engine A — settle signal (rp1-home#3595)", () => {
     // Motion at or over a quarter pixel resets the count even when every fade has arrived.
     assert.equal(nextStableFrames(5, SETTLE_MOTION_PX, true), 0);
     assert.equal(nextStableFrames(5, SETTLE_MOTION_PX / 2, true), 6);
+  });
+});
+
+describe("Engine A — upright fit (rp1-home#3595, M-D1)", () => {
+  const today = (fs: number, aspect: number) => ({
+    left: (-fs * aspect) / 2, right: (fs * aspect) / 2, top: fs / 2, bottom: -fs / 2,
+  });
+  const close = (a: Record<string, number>, b: Record<string, number>, tol = 1e-12) => {
+    for (const k of ["left", "right", "top", "bottom"]) assert.ok(Math.abs(a[k]! - b[k]!) < tol, `${k}: ${a[k]} vs ${b[k]}`);
+  };
+
+  it("keeps today's extents on the desktop bands and on a sideways phone", () => {
+    assert.equal(DESIGN_ASPECT, 1.6);
+    for (const fs of [7.5, 6.4, 5.6]) {
+      close(cameraExtents(fs, 1440 / 900), today(fs, 1440 / 900));
+      close(cameraExtents(fs, 1280 / 800), today(fs, 1280 / 800));
+      close(cameraExtents(fs, 852 / 393), today(fs, 852 / 393));
+    }
+  });
+
+  it("keeps the desktop width on an upright phone band, growing the height instead", () => {
+    const fs = 6.4;
+    const e = cameraExtents(fs, 393 / 583);
+    assert.ok(Math.abs(e.right - e.left - fs * 1.6) < 1e-12, "width is frustumSize x 1.6");
+    assert.ok(Math.abs((e.right - e.left) / (e.top - e.bottom) - 393 / 583) < 1e-12, "the band's own shape");
+    assert.ok(e.top - e.bottom > fs, "taller than the desktop view");
+  });
+
+  it("is continuous at the design aspect and honours a lesson's own design aspect", () => {
+    const fs = 7.5;
+    close(cameraExtents(fs, 1.6 - 1e-12), cameraExtents(fs, 1.6), 1e-9);
+    const own = cameraExtents(fs, 1.0, 2.0);
+    assert.ok(Math.abs(own.right - own.left - fs * 2.0) < 1e-12);
   });
 });

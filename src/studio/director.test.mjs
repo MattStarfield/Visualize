@@ -988,6 +988,33 @@ test("turning the phone with Tune open re-lays the scene; opening Tune alone kee
   assert.equal(rt.api.state().sceneLayout, "landscape");
 });
 
+// rp1-home#3595 (M-D1): an upright 3D page keeps the model's full width, so its hint invites a pinch.
+function uprightHint(engineBundle) {
+  const spec = sampleSpec();
+  spec.engineBundle = engineBundle;
+  const rt = runRuntime(spec, {
+    matchMedia: (query) => ({ matches: query.includes("orientation: portrait") }),
+    beforeRun: (el) => {
+      el("studio-canvas").clientWidth = 393;
+      el("studio-canvas").clientHeight = 583;
+    },
+  });
+  assert.equal(rt.api.state().layout, "portrait-phone");
+  return rt.el("sd-phone-hint").textContent;
+}
+
+test("an upright phone shows the 3D hint on an Engine A page, and the 2D hint otherwise", () => {
+  const scene = (kind) => `globalThis.STUDIO_SCENE = { mount() { return {
+    engineKind: ${JSON.stringify(kind)}, update() {}, setCamera() {}, setFocus() {}, setReveal() {},
+    getCalloutPos() { return null; }, setTheme() {}, resetCamera() {} }; } };`;
+  assert.equal(uprightHint(scene("A")), "Pinch to zoom; turn sideways for a larger view");
+  assert.equal(uprightHint(scene("C")), "Made for a larger screen: turn your phone sideways or pinch to zoom");
+  assert.equal(
+    uprightHint(`globalThis.STUDIO_SCENE = { mount() { throw new Error("no WebGL"); } };`),
+    "Made for a larger screen: turn your phone sideways or pinch to zoom",
+  );
+});
+
 // The unvoiced caption is the narration in display form, the same text studio-voice writes into a
 // clip, so reviewers of an unvoiced page read the captions a learner of the voiced page reads.
 const CAPTION_CASES = [
