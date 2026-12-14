@@ -150,6 +150,16 @@ describe("check-palette — the 3D scene-colour check (rp1-home#3595)", async ()
     }
   });
 
+  it("judges a glow in its material's derived colour by the derivation's rule", () => {
+    const lifted = liftTowardWhite("#0d9488", 0.45);
+    const glow = { role: "meniscus glow", base: lifted, live: lifted, where: "meniscus", glow: true, rule: { name: "lift", from: ["#0d9488"], amount: 0.45 } };
+    assert.deepEqual(judgeSceneColours({ records: [glow], problems: [] }, allowed).failures, []);
+    const off = { ...glow, rule: { name: "lift", from: ["#ff00ff"], amount: 0.45 } };
+    assert.match(judgeSceneColours({ records: [off], problems: [] }, allowed).failures[0], /derived from #ff00ff, which is not in the theme/);
+    const bare = { ...glow, rule: undefined };
+    assert.match(judgeSceneColours({ records: [bare], problems: [] }, allowed).failures[0], /glow #[0-9a-f]{6} is not in the theme/);
+  });
+
   it("fails closed on an empty registry and on no report at all", () => {
     assert.match(judgeSceneColours({ records: [], problems: [] }, allowed).failures[0], /registry is empty/);
     for (const none of [null, undefined, {}, { records: null, problems: [] }]) {

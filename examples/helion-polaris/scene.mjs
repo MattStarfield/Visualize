@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import {
-  ACCENT_TOKENS,
   addArchitecturalEdges,
   baseMount,
   boxPlate,
@@ -8,7 +7,10 @@ import {
   createStudioStage,
   cutawayCylinder,
   flowRibbon,
+  lessonShader,
   pipe,
+  registeredUniform,
+  themedBasicMaterial,
 } from "../../src/studio/engine-a.ts";
 
 /**
@@ -67,15 +69,18 @@ function makePlasmoid(themeDark) {
     uOpacity: { value: 1 },
     uHeat: { value: 0 },
     uDark: { value: themeDark ? 1 : 0 },
-    uColor: { value: new THREE.Color(ACCENT_TOKENS.orange) },
-    uHot: { value: new THREE.Color(ACCENT_TOKENS.gold) },
+    // Theme colours, registered for the palette check (rp1-home#3595). The pale core was a GLSL literal; it is now the
+    // palette's plume core, passed raw as the literal was.
+    uColor: { value: registeredUniform({ accent: "orange" }) },
+    uHot: { value: registeredUniform({ accent: "gold" }) },
+    uCore: { value: registeredUniform({ key: "plumeCore" }, { raw: true }) },
   };
   const vert = /* glsl */ `
     varying vec3 vPos; varying vec3 vN;
     void main(){ vPos = position; vN = normalize(normalMatrix*normal);
       gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`;
   const frag = (ring) => /* glsl */ `
-    uniform float uTime, uOpacity, uHeat, uDark; uniform vec3 uColor, uHot;
+    uniform float uTime, uOpacity, uHeat, uDark; uniform vec3 uColor, uHot, uCore;
     varying vec3 vPos; varying vec3 vN;
     ${NOISE_GLSL}
     void main(){
@@ -84,7 +89,7 @@ function makePlasmoid(themeDark) {
       float body = ${ring ? "0.45 + 0.55*pow(facing, 0.6)" : "pow(1.0 - facing, 1.6)*0.7 + 0.06"};
       vec3 col = mix(uColor, uHot, clamp(${ring ? "0.35 + " : "0.15 + "}uHeat*0.7 + n*0.25, 0.0, 1.0));
       // luminous core: the side of the current ring facing the viewer runs hottest and palest
-      vec3 core = vec3(1.0, 0.95, 0.82);
+      vec3 core = uCore;
       col = mix(col, core, ${ring ? "0.18 + 0.42*pow(facing, 2.0)" : "0.25"} + 0.25*uHeat);
       col = mix(col, min(vec3(1.0), col*1.25 + 0.06), uDark);
       float a = body * (0.65 + 0.5*n) * uOpacity * ${ring ? "0.92" : "0.3"};
@@ -94,7 +99,7 @@ function makePlasmoid(themeDark) {
   const mk = (geo, ring) =>
     new THREE.Mesh(
       geo,
-      new THREE.ShaderMaterial({
+      lessonShader({
         uniforms,
         vertexShader: vert,
         fragmentShader: frag(ring),
@@ -251,9 +256,9 @@ export function mount(canvas, ctx = {}) {
   const fieldUniforms = {
     uPinch: { value: 0 }, uBulge: { value: 0 }, uCenter: { value: 0 }, uOpacity: { value: 1 },
     uRingA: { value: -2 }, uRingB: { value: 2 }, uRingRA: { value: 0.1 }, uRingRB: { value: 0.1 },
-    uDark: { value: dark ? 1 : 0 }, uColor: { value: new THREE.Color(ACCENT_TOKENS.cobalt) },
+    uDark: { value: dark ? 1 : 0 }, uColor: { value: registeredUniform({ accent: "cobalt" }) },
   };
-  const fieldMat = new THREE.ShaderMaterial({
+  const fieldMat = lessonShader({
     uniforms: fieldUniforms,
     transparent: true,
     depthWrite: false,
@@ -298,10 +303,10 @@ export function mount(canvas, ctx = {}) {
   // 9. FUSION: burn flash, plus D-T neutrons streaking straight out through the magnets
   const fusion = new THREE.Group();
   fusion.userData.isFlowRibbon = true;
-  const flashUniforms = { uOpacity: { value: 0 }, uDark: { value: dark ? 1 : 0 }, uCore: { value: new THREE.Color(0xfff4d6) }, uHalo: { value: new THREE.Color(ACCENT_TOKENS.orange) } };
+  const flashUniforms = { uOpacity: { value: 0 }, uDark: { value: dark ? 1 : 0 }, uCore: { value: registeredUniform({ key: "plumeCore" }) }, uHalo: { value: registeredUniform({ accent: "orange" }) } };
   const flash = new THREE.Mesh(
     new THREE.SphereGeometry(1, 32, 20),
-    new THREE.ShaderMaterial({
+    lessonShader({
       uniforms: flashUniforms, transparent: true, depthWrite: false,
       vertexShader: `varying vec3 vN; void main(){ vN = normalize(normalMatrix*normal); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
       fragmentShader: `uniform float uOpacity, uDark; uniform vec3 uCore, uHalo; varying vec3 vN;
@@ -314,7 +319,7 @@ export function mount(canvas, ctx = {}) {
   stage.registerPart("fusion", fusion, { anchor: [0, AXIS_Y + 0.05, 0.02], accent: "ember" });
 
   const NEUTRONS = 56;
-  const nMat = new THREE.MeshBasicMaterial({ color: ACCENT_TOKENS.ember, transparent: true, opacity: 0, depthWrite: false });
+  const nMat = themedBasicMaterial({ accent: "ember" }, { transparent: true, opacity: 0, depthWrite: false });
   const neutrons = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.007, 0.007, 0.22, 5), nMat, NEUTRONS);
   neutrons.userData.isFlowRibbon = true;
   const dirs = [];

@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import {
-  ACCENT_TOKENS,
   addArchitecturalEdges,
   airVolume,
   baseMount,
@@ -396,7 +395,6 @@ export function mount(canvas, ctx = {}) {
     rOuterEnd: 1.24,
     intakeFlare: 0.24,
     color: "cobalt",
-    secondaryColor: 0x60a5fa,
     opacity: 0.42,
     speed: 0.72,
     puffCount: 165,
@@ -420,7 +418,6 @@ export function mount(canvas, ctx = {}) {
     rOuterEnd: 0.56,
     intakeFlare: 0.14,
     color: "cobalt",
-    secondaryColor: 0x93c5fd,
     opacity: 0.24,
     speed: 0.92,
     puffCount: 52,

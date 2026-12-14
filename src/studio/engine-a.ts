@@ -6,6 +6,7 @@ import {
   ENGINE_A_DERIVATIONS,
   ENGINE_A_FIXED,
   hexToNumber,
+  liftTowardWhite,
   numberToHex,
   resolveEngineAPalette,
   type EngineAPalette,
@@ -114,12 +115,26 @@ export function registerColour(owner: object, role: string, hex: number, extra: 
   colourRegistry.set(owner, { role, base: numberToHex(hex), ...extra });
 }
 
+/** Read-only: the colour record of an object, or undefined (for tests and tools; nothing can write through it). */
+export function colourRecordOf(owner: object): Readonly<ColourRecord> | undefined {
+  const r = colourRegistry.get(owner);
+  return r ? Object.freeze({ ...r }) : undefined;
+}
+
+/** Read-only: how the palette check treats a shader: the engine's (or a clean lesson shader), one with a literal, or neither. */
+export function shaderStatusOf(mat: THREE.ShaderMaterial): "vetted" | "literal" | "unvetted" {
+  if (lessonShaderLiterals.has(mat)) return "literal";
+  return engineShaders.has(mat) ? "vetted" : "unvetted";
+}
+
 /** Copies a material's colour records to its clone (registerPart clones a material two parts share). */
 function copyColourRecords(from: THREE.Material, to: THREE.Material): void {
   const rec = colourRegistry.get(from);
   if (rec) colourRegistry.set(to, rec);
   if (from instanceof THREE.ShaderMaterial && to instanceof THREE.ShaderMaterial) {
     if (engineShaders.has(from)) engineShaders.add(to);
+    const literal = lessonShaderLiterals.get(from);
+    if (literal) lessonShaderLiterals.set(to, literal);
     for (const [name, u] of Object.entries(from.uniforms)) {
       const r = u.value instanceof THREE.Color ? colourRegistry.get(u.value) : undefined;
       const target = to.uniforms[name]?.value;
@@ -144,6 +159,120 @@ function registerEngineShader(mat: THREE.ShaderMaterial, roles: Record<string, s
 /** A Color as #rrggbb: sRGB-encoded as three draws it, or its raw channels for a raw uniform. */
 function readHex(c: THREE.Color, raw = false): string {
   return `#${raw ? c.getHexString(THREE.LinearSRGBColorSpace) : c.getHexString()}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Themed colours for a lesson's own parts (rp1-home#3595 Task 10d)            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A colour a lesson may draw: a structure tone, an accent, or another shared palette key, optionally lifted part of the
+ * way toward white (0 < lift < 1), which the palette check verifies as a derivation of the theme colour.
+ */
+export type ColourSpec =
+  | { tone: MonochromeKey; lift?: number }
+  | { accent: AccentKey; lift?: number }
+  | { key: EngineASharedKey; lift?: number };
+
+function resolveSpec(spec: ColourSpec): { hex: number; role: string; rule?: ColourRecord["rule"] } {
+  let base: number;
+  let role: string;
+  if ("tone" in spec) {
+    base = toneColour(spec.tone);
+    role = `tone ${spec.tone}`;
+  } else if ("accent" in spec) {
+    base = accentColour(spec.accent);
+    role = `accent ${spec.accent}`;
+  } else {
+    base = sharedHex(spec.key);
+    role = spec.key;
+  }
+  if (spec.lift === undefined) return { hex: base, role };
+  if (!(Number.isFinite(spec.lift) && spec.lift > 0 && spec.lift < 1)) throw new Error(`lift must be between 0 and 1, not ${spec.lift}`);
+  const from = numberToHex(base);
+  return {
+    hex: hexToNumber(liftTowardWhite(from, spec.lift)),
+    role: `${role} lifted`,
+    rule: { name: "lift", from: [from], amount: spec.lift },
+  };
+}
+
+/** The number for a ColourSpec under the page theme (for a primitive's tone or accent option, use the name instead). */
+export function themedColour(spec: ColourSpec): number {
+  return resolveSpec(spec).hex;
+}
+
+/**
+ * A lesson's own material in a theme colour, registered so the palette check can place it. `emissive` takes a
+ * ColourSpec too; every other parameter goes to MeshStandardMaterial. Use this instead of a raw material or a hex.
+ */
+export function themedMaterial(
+  spec: ColourSpec,
+  params: Omit<THREE.MeshStandardMaterialParameters, "color" | "emissive"> & { emissive?: ColourSpec } = {},
+): THREE.MeshStandardMaterial {
+  const { emissive, ...rest } = params;
+  const colour = resolveSpec(spec);
+  const mat = new THREE.MeshStandardMaterial({
+    ...rest,
+    color: colour.hex,
+    ...(emissive ? { emissive: resolveSpec(emissive).hex } : {}),
+  });
+  registerColour(mat, colour.role, colour.hex, colour.rule ? { rule: colour.rule } : {});
+  return mat;
+}
+
+/** An unlit lesson material (MeshBasicMaterial) in a theme colour, registered like themedMaterial's. */
+export function themedBasicMaterial(
+  spec: ColourSpec,
+  params: Omit<THREE.MeshBasicMaterialParameters, "color"> = {},
+): THREE.MeshBasicMaterial {
+  const colour = resolveSpec(spec);
+  const mat = new THREE.MeshBasicMaterial({ ...params, color: colour.hex });
+  registerColour(mat, colour.role, colour.hex, colour.rule ? { rule: colour.rule } : {});
+  return mat;
+}
+
+/**
+ * A colour for a lesson's own shader uniform, registered under its role: `{ uCore: { value: registeredUniform(...) } }`.
+ * With `raw`, the shader gets the colour's channel values undecoded, as a GLSL literal gave them (use it where a
+ * shader had a colour literal); without it, the colour is decoded from sRGB like any THREE.Color.
+ */
+export function registeredUniform(spec: ColourSpec, { raw = false }: { raw?: boolean } = {}): THREE.Color {
+  const colour = resolveSpec(spec);
+  const n = colour.hex;
+  const c = raw
+    ? new THREE.Color().setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, THREE.LinearSRGBColorSpace)
+    : new THREE.Color(n);
+  registerColour(c, colour.role, n, { ...(colour.rule ? { rule: colour.rule } : {}), ...(raw ? { space: "raw" as const } : {}) });
+  return c;
+}
+
+// A colour written into GLSL as a literal: a vec3 variable set to a vec3 of numbers, a vec4 of numbers written to
+// gl_FragColor, or a mix toward a vec3 of numbers. Noise offsets inside an expression are not colours and do not match.
+const GLSL_COLOUR_LITERAL = [
+  /\bvec3\s+\w+\s*=\s*vec3\s*\(\s*[0-9.]+\s*(?:,\s*[0-9.]+\s*){0,2}\)/,
+  /gl_FragColor\s*=\s*vec4\s*\(\s*[0-9.]+\s*,/,
+  /\bmix\s*\([^,()]+,\s*vec3\s*\(\s*[0-9.]+\s*(?:,\s*[0-9.]+\s*){0,2}\)/,
+];
+const lessonShaderLiterals = new WeakMap<THREE.ShaderMaterial, string>();
+
+/**
+ * A lesson's own shader. Its colours must be uniforms made with registeredUniform, and its GLSL may hold no colour
+ * literal: a shader that does is drawn, but the palette check fails it, naming the literal.
+ */
+export function lessonShader(params: THREE.ShaderMaterialParameters): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial(params);
+  colourRegistry.set(mat, { role: "lesson shader", base: ENGINE_A_FIXED.neutral });
+  const source = `${params.vertexShader ?? ""}\n${params.fragmentShader ?? ""}`;
+  for (const re of GLSL_COLOUR_LITERAL) {
+    const m = source.match(re);
+    if (m) {
+      lessonShaderLiterals.set(mat, m[0].replace(/\s+/g, " ").slice(0, 48));
+      return mat;
+    }
+  }
+  engineShaders.add(mat);
+  return mat;
 }
 
 /** A fixed (never themed) colour: the neutral white multiplier, or black for no emission. */
@@ -1784,6 +1913,16 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
         (ribbonMat.uniforms.uColorMid as { value: THREE.Color }).value.copy(cMid);
         (ribbonMat.uniforms.uColorEnd as { value: THREE.Color }).value.copy(cEnd);
       }
+      // What the lesson set is what is drawn now: register it, so the palette check judges the new colours.
+      registerEngineShader(ribbonMat, {
+        uColorStart: "ribbon start",
+        uColorMid: "ribbon middle",
+        uColorEnd: "ribbon end",
+        uHighlight: "ribbonHighlight",
+      });
+      registerColour(instanced, "ribbon motes", cStart.getHex(), {
+        rule: { name: "mix", from: [cStart.getHex(), cMid.getHex(), cEnd.getHex()].map(numberToHex) },
+      });
     }
 
     const focusOpacity =
@@ -2837,6 +2976,9 @@ export function mistCone(opts: MistConeOptions): MistConeHandle {
       dropletMat.emissive.setHex(updateOpts.colorHex);
       veilMat.color.setHex(updateOpts.colorHex);
       veilMat.emissive.setHex(updateOpts.colorHex);
+      // What the lesson set is what is drawn now: register it, so the palette check judges the new colour.
+      registerColour(dropletMat, "mist droplets", updateOpts.colorHex);
+      registerColour(veilMat, "mist veil", updateOpts.colorHex);
     }
 
     const focusOpacity =
@@ -4866,8 +5008,12 @@ export function createStudioStage(
     const records: SceneColourEntry[] = [];
     const problems: string[] = [];
     const liveBase = new Map<THREE.Material, THREE.Color>();
+    // Only the materials the render loop recolours from their base colour (structure and glass); a flame, ribbon,
+    // mist, liquid or gas material draws its own colour, which the scene may change.
     for (const part of parts.values()) {
-      for (const m of part.materials) if (!m.isLiquid && !m.isGas) liveBase.set(m.material, m.baseColor);
+      for (const m of part.materials) {
+        if (!m.isLiquid && !m.isGas && !m.isFlame && !m.isFlowRibbon && !m.isMistCone) liveBase.set(m.material, m.baseColor);
+      }
     }
     const add = (rec: ColourRecord, live: string, where: string): void => {
       records.push({ role: rec.role, base: rec.base, live, where, ...(rec.rule ? { rule: rec.rule } : {}) });
@@ -4901,7 +5047,9 @@ export function createStudioStage(
           if (any.map) problems.push(`a texture map (${where})`);
           if (m.vertexColors) problems.push(`vertex colours (${where})`);
           if (m instanceof THREE.ShaderMaterial) {
-            if (!engineShaders.has(m)) problems.push(`a shader the engine did not write (${where})`);
+            const literal = lessonShaderLiterals.get(m);
+            if (literal) problems.push(`a colour literal in a lesson shader's GLSL (${where}: ${literal})`);
+            else if (!engineShaders.has(m)) problems.push(`a shader the engine did not write (${where})`);
             for (const [name, u] of Object.entries(m.uniforms)) {
               if (!(u.value instanceof THREE.Color)) continue;
               const ur = colourRegistry.get(u.value);
@@ -4913,7 +5061,9 @@ export function createStudioStage(
           }
           if (any.emissive instanceof THREE.Color && (any.emissiveIntensity ?? 0) > 0) {
             const glow = readHex(any.emissive);
-            records.push({ role: `${rec.role} glow`, base: glow, live: glow, where, glow: true });
+            // A material glowing in its own derived colour (the meniscus) is judged by that colour's rule.
+            const rule = glow === rec.base && rec.rule ? { rule: rec.rule } : {};
+            records.push({ role: `${rec.role} glow`, base: glow, live: glow, where, glow: true, ...rule });
           }
         }
       }

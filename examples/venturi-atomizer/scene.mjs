@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import {
-  ACCENT_TOKENS,
+  accentColour,
   addArchitecturalEdges,
   baseMount,
   createClayMaterial,
@@ -10,6 +10,8 @@ import {
   glassVessel,
   liquidVolume,
   mistCone,
+  themedColour,
+  themedMaterial,
   pistonPlunger,
 } from "../../src/studio/engine-a.ts";
 
@@ -85,9 +87,9 @@ function buildPressurePocketMesh() {
   const coreGeo = new THREE.LatheGeometry(pts, 28);
   coreGeo.rotateZ(-Math.PI / 2);
 
-  const coreMat = new THREE.MeshStandardMaterial({
-    color: ACCENT_TOKENS.cobalt,
-    emissive: ACCENT_TOKENS.cobalt,
+  // Theme colours, registered for the palette check (rp1-home#3595): the accent itself and lifted cobalts.
+  const coreMat = themedMaterial({ accent: "cobalt" }, {
+    emissive: { accent: "cobalt" },
     emissiveIntensity: 1.25,
     roughness: 0.25,
     metalness: 0.04,
@@ -109,9 +111,8 @@ function buildPressurePocketMesh() {
   // Inner intense suction heart right over the dip-tube exit orifice
   const heartGeo = new THREE.SphereGeometry(0.115, 22, 16);
   heartGeo.scale(1.65, 0.92, 0.92);
-  const heartMat = new THREE.MeshStandardMaterial({
-    color: 0x60a5fa,
-    emissive: ACCENT_TOKENS.cobalt,
+  const heartMat = themedMaterial({ accent: "cobalt", lift: 0.16 }, {
+    emissive: { accent: "cobalt" },
     emissiveIntensity: 1.7,
     roughness: 0.2,
     metalness: 0.0,
@@ -131,9 +132,8 @@ function buildPressurePocketMesh() {
   group.add(heartMesh);
 
   // Crisp glowing suction contour rings around the throat axis
-  const ringMat = new THREE.MeshStandardMaterial({
-    color: 0x93c5fd,
-    emissive: ACCENT_TOKENS.cobalt,
+  const ringMat = themedMaterial({ accent: "cobalt", lift: 0.37 }, {
+    emissive: { accent: "cobalt" },
     emissiveIntensity: 1.4,
     roughness: 0.2,
     metalness: 0.0,
@@ -715,7 +715,7 @@ export function mount(canvas, ctx = {}) {
         speedScale: 0.6 + airNorm * 1.05,
         opacityScale: 0.55 + clamp(airNorm * 0.45, 0, 0.7),
         radiusScale: 0.8 + (1 - nozzleFrac) * 0.28,
-        colorHex: pressureDropKpa >= 2.6 ? ACCENT_TOKENS.cobalt : 0x3b82f6,
+        colorHex: pressureDropKpa >= 2.6 ? accentColour("cobalt") : themedColour({ key: "airSecondary" }),
       });
 
       // 5. Glowing cobalt Bernoulli low-pressure suction pocket inside throat
@@ -743,12 +743,12 @@ export function mount(canvas, ctx = {}) {
       // 6. Live 3D Atomized Mist Spray Cone (weightless micro-mist vs heavy coarse droplets!)
       const fineNorm = clamp((95 - dropletSizeUm) / 68, 0, 1); // 1 = ultra-fine mist (<30 µm), 0 = coarse jet
       const mistColor = !isLifting
-        ? ACCENT_TOKENS.cobalt
+        ? accentColour("cobalt")
         : dropletSizeUm < 35
-          ? ACCENT_TOKENS.teal
+          ? accentColour("teal")
           : dropletSizeUm < 65
-            ? ACCENT_TOKENS.orange
-            : ACCENT_TOKENS.gold;
+            ? accentColour("orange")
+            : accentColour("gold");
 
       mistPlume.update(safeDt, {
         speedScale: isLifting ? 0.58 + clamp(airSpeedMs / 82, 0.2, 1.35) : 0.38,

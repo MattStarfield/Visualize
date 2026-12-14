@@ -49,7 +49,19 @@ import {
   liftTowardWhite,
   resolveEngineAPalette,
 } from "./engine-a-palette.mjs";
-import { paletteForA, resolvedPaletteA, toneColour, accentColour } from "./engine-a.ts";
+import {
+  paletteForA,
+  resolvedPaletteA,
+  toneColour,
+  accentColour,
+  colourRecordOf,
+  createClayMaterial,
+  lessonShader,
+  registeredUniform,
+  shaderStatusOf,
+  themedColour,
+  themedMaterial,
+} from "./engine-a.ts";
 
 function assertGeometryClean(geo: THREE.BufferGeometry, label: string): void {
   const pos = geo.getAttribute("position");
@@ -976,5 +988,54 @@ describe("Engine A — palette from the theme (rp1-home#3595, M-D2)", () => {
     // A colour constant in GLSL is a vec3 of three float literals assigned to a colour, or a mix toward one.
     assert.deepEqual(code.match(/vec3\s+c[A-Z]\w*\s*=\s*vec3\(/g) ?? [], []);
     assert.deepEqual(code.match(/mix\(\s*\w+\s*,\s*vec3\(\s*[0-9.]+\s*\)/g) ?? [], []);
+  });
+});
+
+describe("Engine A — the colour registry and the helpers for lessons (rp1-home#3595, ER-D1)", () => {
+  it("registers what the engine builds, and nothing a lesson builds itself", () => {
+    assert.deepEqual(colourRecordOf(createClayMaterial("clayMid")), { role: "tone clayMid", base: "#d6d4cc" });
+    assert.equal(colourRecordOf(new THREE.MeshStandardMaterial({ color: 0x2563eb })), undefined);
+  });
+
+  it("gives a lesson a registered material in a theme colour, and a lifted one with its rule", () => {
+    const plain = themedMaterial({ accent: "cobalt" }, { roughness: 0.4, emissive: { accent: "cobalt" } });
+    assert.deepEqual(colourRecordOf(plain), { role: "accent cobalt", base: "#2563eb" });
+    assert.equal(plain.roughness, 0.4);
+    assert.equal(plain.emissive.getHex(), 0x2563eb);
+    const lifted = themedMaterial({ accent: "cobalt", lift: 0.3 });
+    const rec = colourRecordOf(lifted)!;
+    assert.deepEqual(rec.rule, { name: "lift", from: ["#2563eb"], amount: 0.3 });
+    assert.equal(`#${lifted.color.getHexString()}`, liftTowardWhite("#2563eb", 0.3));
+    assert.equal(rec.base, liftTowardWhite("#2563eb", 0.3));
+    assert.throws(() => themedColour({ accent: "cobalt", lift: 1 }), /lift must be between 0 and 1/);
+  });
+
+  it("follows the page theme", () => {
+    const g = globalThis as { STUDIO_THEME?: unknown };
+    const saved = g.STUDIO_THEME;
+    g.STUDIO_THEME = { schemes: ["light"], engineA: { shared: { teal: "#00ffaa" } } };
+    try {
+      assert.equal(themedColour({ accent: "teal" }), 0x00ffaa);
+      assert.equal(colourRecordOf(registeredUniform({ accent: "teal" }))?.base, "#00ffaa");
+    } finally {
+      g.STUDIO_THEME = saved;
+    }
+  });
+
+  it("vets a lesson shader: colours as registered uniforms pass, a colour literal in GLSL does not", () => {
+    const clean = lessonShader({
+      uniforms: { uCore: { value: registeredUniform({ key: "plumeCore" }) } },
+      vertexShader: "void main() { gl_Position = vec4(position + vec3(0.11, 0.17, 0.23), 1.0); }",
+      fragmentShader: "uniform vec3 uCore; void main() { vec3 col = mix(uCore, uCore * 0.5, 0.3); gl_FragColor = vec4(col, 1.0); }",
+    });
+    assert.equal(shaderStatusOf(clean), "vetted");
+    for (const frag of [
+      "void main() { vec3 core = vec3(1.0, 0.95, 0.82); gl_FragColor = vec4(core, 1.0); }",
+      "void main() { gl_FragColor = vec4(1.0, 0.5, 0.2, 1.0); }",
+      "uniform vec3 uA; void main() { vec3 c = mix(uA, vec3(1.0), 0.2); gl_FragColor = vec4(c, 1.0); }",
+    ]) {
+      assert.equal(shaderStatusOf(lessonShader({ vertexShader: "void main() {}", fragmentShader: frag })), "literal", frag);
+    }
+    assert.equal(shaderStatusOf(new THREE.ShaderMaterial({})), "unvetted");
   });
 });

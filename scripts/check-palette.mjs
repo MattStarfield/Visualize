@@ -178,7 +178,8 @@ export function judgeSceneColours(report, allowed) {
       failures.push(`${role} at ${where}: not a readable colour`);
       continue;
     }
-    if (r.glow) {
+    // A glow is a theme colour or black (no emission); a glow in its material's derived colour follows that rule below.
+    if (r.glow && !r.rule) {
       if (!ok(live) && live !== ENGINE_A_FIXED.off) failures.push(`${role} at ${where}: glow ${live} is not in the theme`);
       continue;
     }
