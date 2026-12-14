@@ -1267,7 +1267,7 @@ export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = [
 // challenge solved across variants, so a reused page would show "Verified" in later shots), then the
 // contact sheets and review/manifest.json. Every page load takes the gate's navigation timeout.
 // Returns { failures, files, manifestSha256 }; `files` are every PNG written.
-async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTimeoutMs, engine = null, settleFrames = DEFAULT_SETTLE_FRAMES }) {
+async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTimeoutMs, engine = null, settleBudget = DEFAULT_SETTLE_FRAMES }) {
   const failures = [];
   const files = [];
   const settle = newSettleStats();
@@ -1318,9 +1318,9 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
         );
         await waitForTransition(page, 380);
         if (engine === "A") {
-          const wait = await waitStageSettled(page, engine, settleFrames);
+          const wait = await waitStageSettled(page, engine, settleBudget);
           addSettle(settle, wait);
-          if (!wait.settled) errs.push(`step ${tile.step}: the 3D camera did not settle in ${settleFrames} frames`);
+          if (!wait.settled) errs.push(`step ${tile.step}: the 3D camera did not settle in ${settleBudget} frames`);
         }
         const full = join(shotsDir, tile.file);
         await page.screenshot({ path: full });
@@ -1406,7 +1406,7 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
   };
 }
 
-async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser", navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS, engineArg = null, settleFrames = DEFAULT_SETTLE_FRAMES }) {
+async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser", navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS, engineArg = null, settleBudget = DEFAULT_SETTLE_FRAMES }) {
   const failures = [];
   const savedShots = [];
   const notes = [];
@@ -1558,9 +1558,9 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
       await page.evaluate((idx) => window.__studio.seekStep(idx), k);
       await settleFrames(page, 6);
       if (engine === "A") {
-        const wait = await waitStageSettled(page, engine, settleFrames);
+        const wait = await waitStageSettled(page, engine, settleBudget);
         addSettle(settle, wait);
-        if (!wait.settled) failures.push(`[${vp.label}] step ${k}: the 3D camera did not settle in ${settleFrames} frames`);
+        if (!wait.settled) failures.push(`[${vp.label}] step ${k}: the 3D camera did not settle in ${settleBudget} frames`);
       }
 
       const snap = await page.evaluate((phone) => {
@@ -1850,9 +1850,9 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
         );
         await waitForTransition(page, 380);
         if (engine === "A") {
-          const wait = await waitStageSettled(page, engine, settleFrames);
+          const wait = await waitStageSettled(page, engine, settleBudget);
           addSettle(settle, wait);
-          if (!wait.settled) failures.push(`[${vp.label}] shot ${cap.name}: the 3D camera did not settle in ${settleFrames} frames`);
+          if (!wait.settled) failures.push(`[${vp.label}] shot ${cap.name}: the 3D camera did not settle in ${settleBudget} frames`);
         }
         const shotPath = join(shotsDir, cap.name);
         await page.screenshot({ path: shotPath });
@@ -2022,7 +2022,7 @@ async function auditAgainstModel(html, config, absModel) {
 }
 
 async function main() {
-  const { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath, engine, settleFrames } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath, engine, settleFrames: settleBudget } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
       "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>] [--engine A|C] [--settle-frames <n>]",
@@ -2100,7 +2100,7 @@ async function main() {
         ua,
         navTimeoutMs,
         engineArg: engine,
-        settleFrames,
+        settleBudget,
       });
       allFailures.push(...res.failures);
       notes.push(...res.notes);
@@ -2118,7 +2118,7 @@ async function main() {
         parsedConfig,
         navTimeoutMs,
         engine: reviewEngine,
-        settleFrames,
+        settleBudget,
       });
       allFailures.push(...review.failures);
       if (reviewEngine === "A") notes.push(settleNote("review", review.settle));

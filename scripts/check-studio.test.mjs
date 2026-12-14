@@ -759,3 +759,20 @@ describe("check-studio — Engine A phone checks and tiles (rp1-home#3595)", () 
     assert.equal(mod.ENGINE_A_PHONE_CHECKS, true);
   });
 });
+
+// rp1-home#3595 Task 5: the gate's frame budget was once a parameter named settleFrames inside auditViewport and
+// captureReviewShots, which also call the settleFrames(page, n) helper, so every real 3D gate run threw "settleFrames
+// is not a function". No function that calls the helper may bind the name.
+describe("the settleFrames helper is never shadowed", () => {
+  it("no function that calls settleFrames(page, n) binds settleFrames", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(new URL("./check-studio.mjs", import.meta.url), "utf8");
+    const starts = [...src.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index }));
+    const binds = /(?:\b(?:let|const|var)\s+settleFrames\b|[{,]\s*settleFrames\s*(?:=|,|\}))/;
+    const offenders = starts.flatMap((f, i) => {
+      const body = src.slice(f.at, i + 1 < starts.length ? starts[i + 1].at : src.length);
+      return /\bsettleFrames\(page\b/.test(body) && binds.test(body) ? [f.name] : [];
+    });
+    assert.deepEqual(offenders, []);
+  });
+});
