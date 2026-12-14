@@ -925,7 +925,9 @@ export function checkEngineContract(diag, engine) {
 // Runs in the page: polls Engine A's settle signal once per animation frame, for at most `max` frames
 // or `wallMs` of wall time (a transport limit under the protocol timeout, never the budget), whichever
 // ends first. Returns the frames waited and the wall time they took.
-export function pollEngineASettled({ max, wallMs, stallMs = NO_FRAME_LIMIT_MS }) {
+// Runs in the page (page.evaluate serializes it), so it names nothing from this module: the 150000 default matches
+// NO_FRAME_LIMIT_MS, which waitStageSettled passes.
+export function pollEngineASettled({ max, wallMs, stallMs = 150000 }) {
   return new Promise((resolveWait) => {
     const start = performance.now();
     let frames = 0;
@@ -977,7 +979,7 @@ export async function waitStageSettled(page, engine, settleFrames = DEFAULT_SETT
   let frames = 0;
   let ms = 0;
   for (;;) {
-    const r = await page.evaluate(pollEngineASettled, { max: settleFrames - frames, wallMs: chunkMs });
+    const r = await page.evaluate(pollEngineASettled, { max: settleFrames - frames, wallMs: chunkMs, stallMs: NO_FRAME_LIMIT_MS });
     frames += r.frames;
     ms += r.elapsedMs;
     if (r.settled) return { settled: true, frames, ms };

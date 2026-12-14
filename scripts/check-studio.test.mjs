@@ -642,7 +642,10 @@ function fakeEngineAPage(settleAt, { framesPerChunk = Infinity } = {}) {
         return 1;
       };
       try {
-        return await (Number.isFinite(framesPerChunk) ? Promise.race([fn(arg), stalled(arg)]) : fn(arg));
+        // As page.evaluate does: the function is rebuilt from its source in global scope, so a reference to this
+        // module's scope fails here as it fails in the browser (rp1-home#3595 Task 5's third run).
+        const inPage = (0, eval)(`(${fn.toString()})`);
+        return await (Number.isFinite(framesPerChunk) ? Promise.race([inPage(arg), stalled(arg)]) : inPage(arg));
       } finally {
         globalThis.window = saved.window;
         globalThis.requestAnimationFrame = saved.raf;
@@ -690,7 +693,7 @@ describe("check-studio — the 3D settle wait counts frames (rp1-home#3595)", ()
     const saved = { window: globalThis.window };
     globalThis.window = { __studio: { diagnostics: () => ({ cameraSettled: true }) } };
     try {
-      const r = await pollEngineASettled({ max: 40, wallMs: 1000 });
+      const r = await (0, eval)(`(${pollEngineASettled.toString()})`)({ max: 40, wallMs: 1000 });
       assert.deepEqual([r.settled, r.frames], [true, 0]);
     } finally {
       globalThis.window = saved.window;
@@ -704,7 +707,7 @@ describe("check-studio — the 3D settle wait counts frames (rp1-home#3595)", ()
     globalThis.requestAnimationFrame = () => 0;   // the frame never comes
     try {
       const t0 = performance.now();
-      const r = await pollEngineASettled({ max: 40, wallMs: 10, stallMs: 50 });
+      const r = await (0, eval)(`(${pollEngineASettled.toString()})`)({ max: 40, wallMs: 10, stallMs: 50 });
       assert.deepEqual([r.settled, r.frames], [false, 0]);
       assert.ok(performance.now() - t0 < 1000);
     } finally {
