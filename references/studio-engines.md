@@ -53,7 +53,7 @@ These rules are enforced directly in the engine tokens and shaders — do **not*
      - `clayMid`: `#d6d4cc` (`0xd6d4cc`) — secondary casings, sub-assemblies, inner baffles
      - `clayDark`: `#9b9991` (`0x9b9991`) — dense structural frames, combustor liners, collars
      - `graphite`: `#4b4e54` (`0x4b4e54`) — shafts, fasteners, nozzles, dark machined hardware
-   - **Saturated Accents** (`ACCENT_TOKENS`) are strictly reserved for **active `focus[]` highlights** and **invisible forces/phenomena** (airflow, liquid, gas, mist, heat, pressure, electric current, active data packets/threads):
+   - **Saturated Accents** (by name, `orange`, `cobalt`, `ember`, `teal`, `gold`; as numbers through `accentColour`, which follows the page theme) are strictly reserved for **active `focus[]` highlights** and **invisible forces/phenomena** (airflow, liquid, gas, mist, heat, pressure, electric current, active data packets/threads):
      - `orange`: `#e05a1e` (`0xe05a1e`) — mechanical drive, energy transfer, primary highlight
      - `cobalt`: `#2563eb` (`0x2563eb`) — cool air/fluid, reads, stable streams
      - `ember`: `#ef4444` (`0xef4444`) — combustion, heat, high pressure, hot jets, evictions
@@ -119,13 +119,22 @@ Use Engine A for **every physical object, machine, fluid/thermal/optical device,
 | `flowRibbon` | `{ curves: [number, number, number][][], radius?, color, colorStops?: { start, mid?, end?, midAt? }, speed?, particleCount?, opacity?, swirlAmp?, swirlFreq? }` → returns `{ group, update(dt, { speedScale?, opacityScale?, radiusScale?, colorHex? }) }` | **For narrow channeled conduits/throats:** feathered crossed orthogonal aerodynamic ribbon shader with multi-harmonic scrolling wisps, optional 3-stop axial thermal gradient (`colorStops`), and fine wind-mote speed needles. |
 | `createClayMaterial` | `(tone?: MonochromeKey, { roughness?, metalness?, side? })` | Color-locked PBR matte-clay / satin-metal material compatible with Dim & Illuminate. |
 | `addArchitecturalEdges` | `(mesh, thresholdDeg = 18, { color?, opacity? })` | Attaches crisp `EdgesGeometry` architectural contour lines to custom Three.js meshes. |
-| `MONOCHROME_TOKENS` / `ACCENT_TOKENS` | Const hex maps | Strict color-lock palette constants. |
+| `toneColour` / `accentColour` | `(name)` → number | A structure tone or an accent **under the page theme**. Use these wherever a number is wanted (`colorHex` in an update). |
+| `themedColour` | `({ tone \| accent \| key, lift? })` → number | Any shared palette colour, optionally lifted toward white (`0 < lift < 1`). |
+| `themedMaterial` / `themedBasicMaterial` | `(spec, params)` | Your own `MeshStandardMaterial` / `MeshBasicMaterial` in a theme colour (`emissive` takes a spec too), registered for the palette check. |
+| `registeredUniform` | `(spec, { raw? })` → `THREE.Color` | A colour uniform for your own shader. `raw: true` passes the channel values undecoded, as a GLSL literal did. |
+| `lessonShader` | `(ShaderMaterialParameters)` | Your own shader. Its colours must be `registeredUniform`s; a colour literal in its GLSL fails the palette check. |
+| `MONOCHROME_TOKENS` / `ACCENT_TOKENS` | Const hex maps | The **built-in** values only. Never draw with them: they ignore the page theme. |
+
+### Colours follow the page theme
+
+A page theme may carry an `engineA` group that recolours the 3D drawing (see `src/studio/engine-a-palette.mjs` for its keys). Every colour the stage draws is registered, and the palette check (`check-palette.mjs --engine A`) fails a lesson that draws anything it cannot place: a raw `new THREE.*Material`, a raw hex, `ACCENT_TOKENS`, a shader of your own made without `lessonShader`, a texture map, vertex colours, fog or a sprite. Pass tones and accents by name to the primitives (`tone: "clayLight"`, `color: "cobalt"`), and use the helpers above for anything you build yourself.
 
 ### Minimal Assembly Example (~32 lines)
 
 ```js
 import {
-  ACCENT_TOKENS, baseMount, bladeRing, createStudioStage,
+  accentColour, baseMount, bladeRing, createStudioStage,
   cutawayCylinder, flowRibbon, shaft,
 } from "../../src/studio/engine-a.ts";
 
@@ -159,7 +168,7 @@ export function mount(canvas, ctx = {}) {
       const spin = (1.5 + 3.0 * (sim.speed ?? 0.8)) * dt;
       rotor.rotation.x += spin;
       axle.rotation.x += spin;
-      flow.update(dt, { speedScale: 0.7 + (sim.flowRate ?? 0.8), colorHex: ACCENT_TOKENS.cobalt });
+      flow.update(dt, { speedScale: 0.7 + (sim.flowRate ?? 0.8), colorHex: accentColour("cobalt") });
       stage.render(dt);
     },
   };

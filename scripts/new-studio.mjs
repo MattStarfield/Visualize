@@ -172,7 +172,7 @@ describe("${slug} simulation model", () => {
 function generateSceneEngineA(kitImport, title) {
   return `import * as THREE from "three";
 import {
-  ACCENT_TOKENS,
+  accentColour,
   baseMount,
   createStudioStage,
   cutawayCylinder,
@@ -302,7 +302,9 @@ export function mount(canvas, ctx = {}) {
       stream.update(safeDt, {
         speedScale: 0.6 + speed * 0.7,
         opacityScale: 0.6 + Number(sim.driveNorm ?? 0.5) * 0.6,
-        colorHex: boosted ? ACCENT_TOKENS.orange : ACCENT_TOKENS.cobalt,
+        // Theme colours (rp1-home#3595): accentColour follows the page theme; a raw hex or the built-in token maps do
+        // not, and the palette check fails them.
+        colorHex: boosted ? accentColour("orange") : accentColour("cobalt"),
       });
       stage.render(safeDt);
     },

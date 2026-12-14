@@ -96,6 +96,12 @@ describe("scripts/new-studio.mjs 2-Engine scaffolder", () => {
       );
       assert.ok(sceneSrc.includes("getRegisteredIds()"), "scene.mjs must expose getRegisteredIds()");
       assert.ok(sceneSrc.includes("getCameraPresets()"), "scene.mjs must expose getCameraPresets()");
+      if (tc.engine === "A") {
+        // rp1-home#3595: a 3D scene takes its colours from the page theme through the helpers, never raw.
+        assert.ok(sceneSrc.includes("accentColour("), "an Engine A scene uses the themed colour helpers");
+        assert.ok(!sceneSrc.includes("ACCENT_TOKENS") && !sceneSrc.includes("MONOCHROME_TOKENS"), "no built-in token maps");
+        assert.ok(!/0x[0-9a-fA-F]{6}/.test(sceneSrc), "no raw hex colour");
+      }
       for (const prim of tc.primitives) {
         assert.ok(sceneSrc.includes(prim), `scene.mjs for Engine ${tc.engine} must use ${prim}`);
       }
