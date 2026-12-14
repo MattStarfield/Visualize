@@ -3871,10 +3871,121 @@ interface RegisteredPart {
   targetAccentHex: number;
 }
 
-interface CameraTransition {
+export interface CameraTransition {
   targetPos: THREE.Vector3;
   targetLookAt: THREE.Vector3;
   targetZoom: number;
+}
+
+// ---- Settle signal (rp1-home#3595) -----------------------------------------------------------------
+// The check gate waits for the stage to settle before it audits a step or takes a picture. The stage
+// is settled when two consecutive rendered frames moved the picture by less than a quarter pixel and
+// every reveal, focus and dim weight has arrived. The arithmetic lives in these pure helpers, because
+// a stage needs a WebGL context and no test builds one.
+
+/** Below this many screen pixels of motion between two rendered frames, the camera is at rest. */
+export const SETTLE_MOTION_PX = 0.25;
+/** A reveal, focus or dim weight within this distance of its target has arrived. */
+export const SETTLE_WEIGHT_EPS = 0.004;
+/** Consecutive at-rest frames before the stage reports settled. */
+export const SETTLE_STABLE_FRAMES = 2;
+
+/** A point in space (a THREE.Vector3 qualifies). */
+export interface Point3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** A camera pose: where the camera is, what it looks at, and its zoom. */
+export interface CameraPose {
+  position: Point3;
+  target: Point3;
+  zoom: number;
+}
+
+/** The frame time the stage animates with: clamped to 0.1 s, so a slow frame never jumps. */
+export function clampFrameDt(dt: number): number {
+  return Number.isFinite(dt) ? Math.max(0, Math.min(dt, 0.1)) : 0.016;
+}
+
+/** The share of the remaining distance a Director camera move covers in one frame. */
+export function cameraEase(dt: number): number {
+  return 1 - Math.exp(-clampFrameDt(dt) * 6.5);
+}
+
+/**
+ * One frame of the stage camera: the Director's transition (eased, snapped when close), then
+ * OrbitControls (damping and the polar clamp). Returns the transition still running, or null.
+ * A preset past the polar clamp keeps its transition forever, because the clamp pulls the camera
+ * back each frame; the pose still converges, which is why "settled" reads motion, not this value.
+ */
+export function advanceCamera(
+  camera: THREE.OrthographicCamera,
+  controls: { target: THREE.Vector3; update(): boolean },
+  transition: CameraTransition | null,
+  dt: number,
+): CameraTransition | null {
+  let next = transition;
+  if (next) {
+    const camEase = cameraEase(dt);
+    camera.position.lerp(next.targetPos, camEase);
+    controls.target.lerp(next.targetLookAt, camEase);
+    camera.zoom += (next.targetZoom - camera.zoom) * camEase;
+    camera.updateProjectionMatrix();
+
+    const posDone = camera.position.distanceToSquared(next.targetPos) < 1e-4;
+    const tgtDone = controls.target.distanceToSquared(next.targetLookAt) < 1e-4;
+    const zoomDone = Math.abs(camera.zoom - next.targetZoom) < 2e-3;
+    if (posDone && tgtDone && zoomDone) {
+      camera.position.copy(next.targetPos);
+      controls.target.copy(next.targetLookAt);
+      camera.zoom = next.targetZoom;
+      camera.updateProjectionMatrix();
+      next = null;
+    }
+  }
+  controls.update();
+  return next;
+}
+
+function distance3(a: Point3, b: Point3): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+/**
+ * How far, in screen pixels, the picture of an orthographic camera moved between two poses:
+ * the larger of the position and target moves at the current scale, plus the zoom change at the
+ * corner of the band. `viewHeight` is the camera's top minus bottom (world units at zoom 1).
+ * Any non-finite input reads as moving.
+ */
+export function cameraMotionPx(
+  prev: CameraPose,
+  cur: CameraPose,
+  view: { widthPx: number; heightPx: number; viewHeight: number },
+): number {
+  const move = Math.max(distance3(prev.position, cur.position), distance3(prev.target, cur.target));
+  const pxPerUnit = (view.heightPx * cur.zoom) / view.viewHeight;
+  const halfDiagonal = 0.5 * Math.hypot(view.widthPx, view.heightPx);
+  const zoomPx = (halfDiagonal * Math.abs(cur.zoom - prev.zoom)) / Math.max(Math.abs(cur.zoom), 1e-9);
+  const px = move * pxPerUnit + zoomPx;
+  return Number.isFinite(px) ? px : Number.POSITIVE_INFINITY;
+}
+
+/** True when a fading weight has arrived at its target. */
+export function weightAtRest(current: number, target: number): boolean {
+  return Math.abs(target - current) <= SETTLE_WEIGHT_EPS;
+}
+
+/** The at-rest frame count after one more frame: it grows only while nothing moves. */
+export function nextStableFrames(stable: number, motionPx: number, fadesAtRest: boolean): number {
+  return motionPx < SETTLE_MOTION_PX && fadesAtRest ? stable + 1 : 0;
+}
+
+/** The hooks a stage publishes on the page, for the check gate (never through a lesson's controller). */
+export interface EngineAPageHooks {
+  mounted: true;
+  settled(): boolean;
 }
 
 export function createStudioStage(
@@ -3973,9 +4084,20 @@ export function createStudioStage(
   controls.minPolarAngle = Math.PI * 0.06;
 
   let cameraTransition: CameraTransition | null = null;
+
+  // Settle state (rp1-home#3595): consecutive at-rest frames, and the pose of the last rendered frame.
+  let stableFrames = 0;
+  const lastPose = { position: new THREE.Vector3(), target: new THREE.Vector3(), zoom: 1 };
+  let lastPoseValid = false;
+  const markMoving = (): void => {
+    stableFrames = 0;
+    lastPoseValid = false;
+  };
+
   const onControlStart = (): void => {
     // Immediately yield Director camera transition when the user drags/zooms.
     cameraTransition = null;
+    markMoving();
   };
   controls.addEventListener("start", onControlStart);
 
@@ -4002,6 +4124,7 @@ export function createStudioStage(
 
   const applyThemeToScene = (theme: StudioTheme): void => {
     currentTheme = theme;
+    markMoving();
     if (theme === "dark") {
       scene.background = new THREE.Color(0x111317);
       scene.environmentIntensity = 0.55;
@@ -4060,6 +4183,7 @@ export function createStudioStage(
   applyThemeToScene(currentTheme);
 
   const resize = (): void => {
+    markMoving();
     const { width, height } = getViewportSize();
     const aspect = width / height;
     camera.left = (-frustumSize * aspect) / 2;
@@ -4230,6 +4354,7 @@ export function createStudioStage(
     ids: string[] | null,
     accentOverrides: Record<string, AccentKey> = {},
   ): void => {
+    markMoving();
     focusAccentOverrides = { ...accentOverrides };
     if (!ids || ids.length === 0) {
       focusedIds = null;
@@ -4249,6 +4374,7 @@ export function createStudioStage(
   };
 
   const setReveal = (ids: string[] | null): void => {
+    markMoving();
     if (ids === null) {
       for (const part of parts.values()) {
         part.revealTarget = 1;
@@ -4275,6 +4401,7 @@ export function createStudioStage(
       console.error(`[engine-a] Unknown camera preset "${preset}"`);
     }
     const cfg = presets[preset] ?? presets.hero ?? DEFAULT_CAMERA_PRESETS.hero!;
+    markMoving();
     cameraTransition = {
       targetPos: new THREE.Vector3(...cfg.position),
       targetLookAt: new THREE.Vector3(...cfg.target),
@@ -4303,36 +4430,15 @@ export function createStudioStage(
   };
 
   const render = (dt: number): void => {
-    const safeDt = Number.isFinite(dt) ? Math.max(0, Math.min(dt, 0.1)) : 0.016;
+    const safeDt = clampFrameDt(dt);
     const ease = 1 - Math.exp(-safeDt * 8.5);
-    const camEase = 1 - Math.exp(-safeDt * 6.5);
 
-    // Smooth Director camera lerp (automatically cancelled on user drag)
-    if (cameraTransition) {
-      camera.position.lerp(cameraTransition.targetPos, camEase);
-      controls.target.lerp(cameraTransition.targetLookAt, camEase);
-      camera.zoom += (cameraTransition.targetZoom - camera.zoom) * camEase;
-      camera.updateProjectionMatrix();
-
-      const posDone =
-        camera.position.distanceToSquared(cameraTransition.targetPos) < 1e-4;
-      const tgtDone =
-        controls.target.distanceToSquared(cameraTransition.targetLookAt) < 1e-4;
-      const zoomDone =
-        Math.abs(camera.zoom - cameraTransition.targetZoom) < 2e-3;
-      if (posDone && tgtDone && zoomDone) {
-        camera.position.copy(cameraTransition.targetPos);
-        controls.target.copy(cameraTransition.targetLookAt);
-        camera.zoom = cameraTransition.targetZoom;
-        camera.updateProjectionMatrix();
-        cameraTransition = null;
-      }
-    }
-
-    controls.update();
+    // Smooth Director camera lerp (automatically cancelled on user drag), then OrbitControls.
+    cameraTransition = advanceCamera(camera, controls, cameraTransition, safeDt);
 
     // Update progressive reveal + dim & illuminate per registered part
     const dimTint = currentTheme === "dark" ? dimTargetDark : dimTargetLight;
+    let fadesAtRest = true;
 
     for (const part of parts.values()) {
       // Reveal glide
@@ -4362,6 +4468,13 @@ export function createStudioStage(
 
       part.focusWeight += (targetFocus - part.focusWeight) * ease;
       part.dimWeight += (targetDim - part.dimWeight) * ease;
+      if (
+        !weightAtRest(part.revealAlpha, part.revealTarget) ||
+        !weightAtRest(part.focusWeight, targetFocus) ||
+        !weightAtRest(part.dimWeight, targetDim)
+      ) {
+        fadesAtRest = false;
+      }
 
       // Propagate focus opacity scale & revealAlpha for animated flowRibbons / mistCones
       const focusOpacityScale = 1 - 0.72 * part.dimWeight;
@@ -4477,8 +4590,33 @@ export function createStudioStage(
       }
     }
 
+    // Settle signal: compare this frame's camera pose with the last rendered one.
+    const { width: bandW, height: bandH } = getViewportSize();
+    const pose: CameraPose = { position: camera.position, target: controls.target, zoom: camera.zoom };
+    const motionPx = lastPoseValid
+      ? cameraMotionPx(lastPose, pose, {
+          widthPx: bandW,
+          heightPx: bandH,
+          viewHeight: camera.top - camera.bottom,
+        })
+      : Number.POSITIVE_INFINITY;
+    lastPose.position.copy(camera.position);
+    lastPose.target.copy(controls.target);
+    lastPose.zoom = camera.zoom;
+    lastPoseValid = true;
+    stableFrames = nextStableFrames(stableFrames, motionPx, fadesAtRest);
+
     renderer.render(scene, camera);
   };
+
+  // Page hooks for the check gate (rp1-home#3595): on a page global, the way Engine C publishes
+  // __STUDIO_ENGINE_PALETTE, so every lesson gets them whatever its scene's mount() returns.
+  const pageHooks: EngineAPageHooks = {
+    mounted: true,
+    settled: () => stableFrames >= SETTLE_STABLE_FRAMES,
+  };
+  const pageGlobal = globalThis as { __STUDIO_ENGINE_A?: EngineAPageHooks };
+  pageGlobal.__STUDIO_ENGINE_A = pageHooks;
 
   const dispose = (): void => {
     controls.removeEventListener("start", onControlStart);
@@ -4486,6 +4624,7 @@ export function createStudioStage(
     envTarget.dispose();
     pmrem.dispose();
     renderer.dispose();
+    if (pageGlobal.__STUDIO_ENGINE_A === pageHooks) delete pageGlobal.__STUDIO_ENGINE_A;
   };
 
   return {

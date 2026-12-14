@@ -26,7 +26,18 @@ import {
   projectObjectAnchor,
   shaft,
   spring,
+  SETTLE_MOTION_PX,
+  SETTLE_STABLE_FRAMES,
+  advanceCamera,
+  cameraEase,
+  cameraMotionPx,
+  clampFrameDt,
+  nextStableFrames,
+  weightAtRest,
+  type CameraPose,
+  type CameraTransition,
 } from "./engine-a.ts";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 
 function assertGeometryClean(geo: THREE.BufferGeometry, label: string): void {
   const pos = geo.getAttribute("position");
@@ -708,5 +719,145 @@ describe("Engine A — Fluid, Glass & Aerosol Primitives", () => {
       }
       assert.ok(m.determinant() > 1e-12, `jetPlume spark ${i} matrix must be non-degenerate`);
     }
+  });
+});
+
+
+// ---- Settle signal (rp1-home#3595 Task 1) -------------------------------------------------------------
+
+/** A DOM element just real enough for OrbitControls to attach to (tests run without a DOM). */
+function fakeElement(): HTMLElement {
+  const noop = (): void => {};
+  return {
+    style: {},
+    clientHeight: 900,
+    addEventListener: noop,
+    removeEventListener: noop,
+    ownerDocument: { addEventListener: noop, removeEventListener: noop },
+  } as unknown as HTMLElement;
+}
+
+/** The stage's camera rig at a band size, with its real OrbitControls and polar limits. */
+function stageCamera(width: number, height: number, frustum = 7.5) {
+  const aspect = width / height;
+  const camera = new THREE.OrthographicCamera(
+    (-frustum * aspect) / 2, (frustum * aspect) / 2, frustum / 2, -frustum / 2, -50, 120,
+  );
+  const controls = new OrbitControls(camera, fakeElement());
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.maxPolarAngle = Math.PI * 0.88;
+  controls.minPolarAngle = Math.PI * 0.06;
+  camera.position.set(8.5, 4.8, 9.2);
+  controls.target.set(0, 0, 0);
+  camera.updateProjectionMatrix();
+  controls.update();
+  return { camera, controls, width, height };
+}
+
+function poseOf(camera: THREE.OrthographicCamera, controls: OrbitControls): CameraPose {
+  return { position: camera.position.clone(), target: controls.target.clone(), zoom: camera.zoom };
+}
+
+/** Run the stage camera frame by frame until it reports settled; returns the frames it took. */
+function framesToSettle(
+  rig: ReturnType<typeof stageCamera>,
+  move: CameraTransition,
+  dt: number,
+  maxFrames: number,
+): { frames: number; transition: CameraTransition | null } {
+  let transition: CameraTransition | null = move;
+  let prev: CameraPose | null = null;
+  let stable = 0;
+  for (let frame = 1; frame <= maxFrames; frame++) {
+    transition = advanceCamera(rig.camera, rig.controls, transition, dt);
+    const pose = poseOf(rig.camera, rig.controls);
+    const motion = prev
+      ? cameraMotionPx(prev, pose, {
+          widthPx: rig.width,
+          heightPx: rig.height,
+          viewHeight: rig.camera.top - rig.camera.bottom,
+        })
+      : Number.POSITIVE_INFINITY;
+    prev = pose;
+    stable = nextStableFrames(stable, motion, true);
+    if (stable >= SETTLE_STABLE_FRAMES) return { frames: frame, transition };
+  }
+  return { frames: Number.POSITIVE_INFINITY, transition };
+}
+
+describe("Engine A — settle signal (rp1-home#3595)", () => {
+  it("clamps the frame time and eases the camera the same share per frame below 10 fps", () => {
+    assert.equal(clampFrameDt(0.5), 0.1);
+    assert.equal(clampFrameDt(-1), 0);
+    assert.equal(clampFrameDt(Number.NaN), 0.016);
+    // Below 10 fps every frame covers 47.8% of the remaining distance (keeps 52.2%), whatever the wall time.
+    assert.ok(Math.abs(cameraEase(0.1) - 0.478) < 1e-3);
+    assert.equal(cameraEase(3.3), cameraEase(0.1));
+  });
+
+  it("measures motion in screen pixels: a move, a zoom, and non-finite input", () => {
+    const view = { widthPx: 1440, heightPx: 900, viewHeight: 7.5 };
+    const a: CameraPose = { position: { x: 0, y: 0, z: 10 }, target: { x: 0, y: 0, z: 0 }, zoom: 1 };
+    // 0.01 world units at 120 px per unit is 1.2 px.
+    const moved: CameraPose = { ...a, target: { x: 0.01, y: 0, z: 0 } };
+    assert.ok(Math.abs(cameraMotionPx(a, moved, view) - 1.2) < 1e-9);
+    // A 0.1% zoom change moves the band's corner by half its diagonal times 0.001.
+    const zoomed: CameraPose = { ...a, zoom: 1.001 };
+    const corner = 0.5 * Math.hypot(1440, 900);
+    assert.ok(Math.abs(cameraMotionPx(a, zoomed, view) - (corner * 0.001) / 1.001) < 1e-9);
+    assert.equal(cameraMotionPx(a, a, view), 0);
+    const broken: CameraPose = { ...a, zoom: Number.NaN };
+    assert.equal(cameraMotionPx(a, broken, view), Number.POSITIVE_INFINITY);
+  });
+
+  it("settles a preset move within the gate's frame budget, at a slow and a fast frame rate", () => {
+    const side: CameraTransition = {
+      targetPos: new THREE.Vector3(0, 0.7, 12.5),
+      targetLookAt: new THREE.Vector3(0, 0, 0),
+      targetZoom: 1.05,
+    };
+    const slow = framesToSettle(stageCamera(1440, 900), side, 0.1, 400);
+    assert.ok(slow.frames > 5 && slow.frames <= 40, `0.1 s frames: settled in ${slow.frames}`);
+    assert.equal(slow.transition, null, "the transition finishes for a preset inside the clamp");
+    const fast = framesToSettle(stageCamera(1440, 900), side, 1 / 60, 400);
+    assert.ok(Number.isFinite(fast.frames), "60 fps settles too");
+  });
+
+  it("settles a preset past the polar clamp, whose transition never finishes", () => {
+    // Straight above the target: polar angle 0, under the 0.06·π minimum the controls enforce.
+    const overhead: CameraTransition = {
+      targetPos: new THREE.Vector3(0, 12.5, 0.001),
+      targetLookAt: new THREE.Vector3(0, 0, 0),
+      targetZoom: 1,
+    };
+    const rig = stageCamera(393, 583);
+    const run = framesToSettle(rig, overhead, 0.1, 400);
+    assert.notEqual(run.transition, null, "the clamp keeps the transition alive");
+    assert.ok(run.frames <= 40, `settled in ${run.frames} frames although the transition is still set`);
+    const polar = new THREE.Spherical().setFromVector3(rig.camera.position.clone().sub(rig.controls.target));
+    assert.ok(polar.phi >= Math.PI * 0.06 - 1e-9, "the camera rests on the clamp");
+  });
+
+  it("is not settled while a fade runs, and settles two frames after it arrives", () => {
+    let stable = 0;
+    let reveal = 0;
+    const ease = 1 - Math.exp(-0.1 * 8.5);
+    let firstRestFrame = -1;
+    let settledFrame = -1;
+    for (let frame = 1; frame <= 60 && settledFrame < 0; frame++) {
+      reveal += (1 - reveal) * ease;
+      if (Math.abs(1 - reveal) < 0.004) reveal = 1;
+      const atRest = weightAtRest(reveal, 1);
+      if (atRest && firstRestFrame < 0) firstRestFrame = frame;
+      stable = nextStableFrames(stable, 0, atRest);
+      if (!atRest) assert.equal(stable, 0, `frame ${frame}: a running fade is never settled`);
+      if (stable >= SETTLE_STABLE_FRAMES) settledFrame = frame;
+    }
+    assert.ok(firstRestFrame > 1);
+    assert.equal(settledFrame, firstRestFrame + SETTLE_STABLE_FRAMES - 1);
+    // Motion at or over a quarter pixel resets the count even when every fade has arrived.
+    assert.equal(nextStableFrames(5, SETTLE_MOTION_PX, true), 0);
+    assert.equal(nextStableFrames(5, SETTLE_MOTION_PX / 2, true), 6);
   });
 });

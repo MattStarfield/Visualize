@@ -344,6 +344,19 @@ function directorRuntime(CONFIG, externalSimModel) {
   };
 
   let controller = null;
+  // Engine A's settle signal for diagnostics() (rp1-home#3595). Engine A publishes its hooks on a page
+  // global, never through the lesson's controller, so every lesson has them: true or false from the
+  // stage, null for Engine C or when no stage published hooks.
+  const engineASettled = (engineKind) => {
+    if (engineKind === "C") return null;
+    const hooks = globalThis.__STUDIO_ENGINE_A;
+    if (!hooks || typeof hooks.settled !== "function") return null;
+    try {
+      return Boolean(hooks.settled());
+    } catch {
+      return false;
+    }
+  };
   // One narration element, created inside the first Play tap and reused for every clip: iOS Safari
   // lets an element play without a tap only after a tap has played it once.
   let audioEl = null;
@@ -1708,26 +1721,33 @@ function directorRuntime(CONFIG, externalSimModel) {
       }
       return out;
     },
-    diagnostics: () => ({
-      engineKind: controller?.engineKind ?? (document.querySelector?.(".ec-svg") ? "C" : "A"),
-      registeredIds: typeof controller?.getRegisteredIds === "function" ? controller.getRegisteredIds() : null,
-      cameraPresets: typeof controller?.getCameraPresets === "function" ? controller.getCameraPresets() : null,
-      variantKeys: Array.from(variantKeys),
-      controls: CONTROLS.slice(),
-      stepsMeta: STEPS.map((s, idx) => ({
-        step: idx,
-        rawCalloutCount: s.rawCalloutCount ?? (s.callouts || []).length,
-        callouts: (s.callouts || []).map((c) => c.target),
-        focus: s.focus,
-        reveal: s.reveal,
-        cameraPreset: s.camera?.preset ?? null,
-        simKeys: Object.keys(s.sim || {}),
-        hasTryOut: Boolean(s.tryOut),
-        tryOutCompiledOk: s.tryOut ? !tryOutCompileErrors.has(idx) : true,
-      })),
-      compileErrors: compileErrors.slice(),
-      runtimeIssues: runtimeIssues.slice(),
-    }),
+    diagnostics: () => {
+      const engineKind = controller?.engineKind ?? (document.querySelector?.(".ec-svg") ? "C" : "A");
+      return {
+        engineKind,
+        // True only once a scene's mount() returned a controller (a failed mount leaves it null).
+        mounted: controller != null,
+        // Engine A's settle signal from its page global (rp1-home#3595); null for Engine C or no stage.
+        cameraSettled: engineASettled(engineKind),
+        registeredIds: typeof controller?.getRegisteredIds === "function" ? controller.getRegisteredIds() : null,
+        cameraPresets: typeof controller?.getCameraPresets === "function" ? controller.getCameraPresets() : null,
+        variantKeys: Array.from(variantKeys),
+        controls: CONTROLS.slice(),
+        stepsMeta: STEPS.map((s, idx) => ({
+          step: idx,
+          rawCalloutCount: s.rawCalloutCount ?? (s.callouts || []).length,
+          callouts: (s.callouts || []).map((c) => c.target),
+          focus: s.focus,
+          reveal: s.reveal,
+          cameraPreset: s.camera?.preset ?? null,
+          simKeys: Object.keys(s.sim || {}),
+          hasTryOut: Boolean(s.tryOut),
+          tryOutCompiledOk: s.tryOut ? !tryOutCompileErrors.has(idx) : true,
+        })),
+        compileErrors: compileErrors.slice(),
+        runtimeIssues: runtimeIssues.slice(),
+      };
+    },
     state: () => ({
       sceneId: CONFIG.sceneId,
       step: state.step,

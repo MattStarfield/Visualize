@@ -467,6 +467,59 @@ test("diagnostics() exposes rawCalloutCount, registeredIds, cameraPresets, contr
   assert.equal(diag.stepsMeta[1].tryOutCompiledOk, true);
 });
 
+// rp1-home#3595: Engine A's settle signal and the mounted flag, read from the page global.
+const engineAController = `{
+  engineKind: "A",
+  update() {}, setCamera() {}, setFocus() {}, setReveal() {},
+  getCalloutPos() { return null; }, setTheme() {}, resetCamera() {},
+}`;
+
+test("diagnostics() reads Engine A's settle signal from its page global, never from the controller", () => {
+  const spec = sampleSpec();
+  spec.engineBundle = `
+    globalThis.__settledAnswer = false;
+    globalThis.__STUDIO_ENGINE_A = { mounted: true, settled() { return globalThis.__settledAnswer; } };
+    globalThis.STUDIO_SCENE = { mount() { return ${engineAController}; } };
+  `;
+  const { api, sandbox, errors } = runRuntime(spec);
+  assert.equal(errors.length, 0);
+  let diag = api.diagnostics();
+  assert.equal(diag.mounted, true);
+  assert.equal(diag.cameraSettled, false);
+  sandbox.__settledAnswer = true;
+  diag = api.diagnostics();
+  assert.equal(diag.cameraSettled, true);
+});
+
+test("diagnostics() reports no settle signal for an Engine A page without hooks, and none for Engine C", () => {
+  const bare = sampleSpec();
+  bare.engineBundle = `globalThis.STUDIO_SCENE = { mount() { return ${engineAController}; } };`;
+  const a = runRuntime(bare).api.diagnostics();
+  assert.equal(a.engineKind, "A");
+  assert.equal(a.mounted, true);
+  assert.equal(a.cameraSettled, null);
+
+  const c = sampleSpec();
+  c.engineBundle = `
+    globalThis.__STUDIO_ENGINE_A = { mounted: true, settled() { return true; } };
+    globalThis.STUDIO_SCENE = { mount() { return { ...${engineAController}, engineKind: "C" }; } };
+  `;
+  const diagC = runRuntime(c).api.diagnostics();
+  assert.equal(diagC.engineKind, "C");
+  assert.equal(diagC.cameraSettled, null);
+});
+
+test("diagnostics() reports mounted: false when the scene's mount throws, and a throwing settled() reads false", () => {
+  const spec = sampleSpec();
+  spec.engineBundle = `
+    globalThis.__STUDIO_ENGINE_A = { mounted: true, settled() { throw new Error("no stage"); } };
+    globalThis.STUDIO_SCENE = { mount() { throw new Error("WebGL unavailable"); } };
+  `;
+  const diag = runRuntime(spec).api.diagnostics();
+  assert.equal(diag.mounted, false);
+  assert.equal(diag.cameraSettled, false);
+});
+
 test("runtime logs console.error on broken checkSrc, throwing simModel, telemetry, and controller.update (throttled per step)", () => {
   const spec = sampleSpec();
   spec.steps[1].tryOut.checkSrc = "((broken syntax =>";
