@@ -6,6 +6,7 @@ import {
   ENGINE_A_DERIVATIONS,
   ENGINE_A_FIXED,
   hexToNumber,
+  numberToHex,
   resolveEngineAPalette,
   type EngineAPalette,
   type EngineASchemeKey,
@@ -89,6 +90,62 @@ export function accentColour(accent: AccentKey): number {
   return sharedHex(accent);
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Scene-colour registry (rp1-home#3595, ER-D1: full registry, fail closed)   */
+/* -------------------------------------------------------------------------- */
+
+/** One colour the engine draws: its role, its base as #rrggbb, and for a derived colour the rule it follows. */
+export interface ColourRecord {
+  role: string;
+  base: string;
+  rule?: { name: "lift" | "mix"; from: string[]; amount?: number };
+  /** "raw": a uniform fed raw channel values (a former GLSL literal), read back without sRGB encoding. */
+  space?: "raw";
+}
+
+// Keyed by the very object that holds the colour (a material, a light, a Color, an InstancedMesh), so only engine code
+// can register one: a lesson cannot forge an entry, and anything it builds itself is unregistered.
+const colourRegistry = new WeakMap<object, ColourRecord>();
+// Shader materials whose GLSL the engine wrote (no colour literals in it); a lesson's own shader is not among them.
+const engineShaders = new WeakSet<THREE.ShaderMaterial>();
+
+/** Registers the colour `owner` draws, under `role`. */
+export function registerColour(owner: object, role: string, hex: number, extra: Omit<ColourRecord, "role" | "base"> = {}): void {
+  colourRegistry.set(owner, { role, base: numberToHex(hex), ...extra });
+}
+
+/** Copies a material's colour records to its clone (registerPart clones a material two parts share). */
+function copyColourRecords(from: THREE.Material, to: THREE.Material): void {
+  const rec = colourRegistry.get(from);
+  if (rec) colourRegistry.set(to, rec);
+  if (from instanceof THREE.ShaderMaterial && to instanceof THREE.ShaderMaterial) {
+    if (engineShaders.has(from)) engineShaders.add(to);
+    for (const [name, u] of Object.entries(from.uniforms)) {
+      const r = u.value instanceof THREE.Color ? colourRegistry.get(u.value) : undefined;
+      const target = to.uniforms[name]?.value;
+      if (r && target instanceof THREE.Color) colourRegistry.set(target, r);
+    }
+  }
+}
+
+/** Registers an engine shader and its colour uniforms (each uniform's role is given; any other Color uniform fails). */
+function registerEngineShader(mat: THREE.ShaderMaterial, roles: Record<string, string>): void {
+  engineShaders.add(mat);
+  colourRegistry.set(mat, { role: "shader", base: ENGINE_A_FIXED.neutral });
+  for (const [name, role] of Object.entries(roles)) {
+    const v = mat.uniforms[name]?.value;
+    if (v instanceof THREE.Color) {
+      const raw = colourRegistry.get(v)?.space === "raw";
+      colourRegistry.set(v, { role, base: readHex(v, raw), ...(raw ? { space: "raw" as const } : {}) });
+    }
+  }
+}
+
+/** A Color as #rrggbb: sRGB-encoded as three draws it, or its raw channels for a raw uniform. */
+function readHex(c: THREE.Color, raw = false): string {
+  return `#${raw ? c.getHexString(THREE.LinearSRGBColorSpace) : c.getHexString()}`;
+}
+
 /** A fixed (never themed) colour: the neutral white multiplier, or black for no emission. */
 const NEUTRAL_WHITE = hexToNumber(ENGINE_A_FIXED.neutral);
 const EMISSION_OFF = hexToNumber(ENGINE_A_FIXED.off);
@@ -99,7 +156,9 @@ const EMISSION_OFF = hexToNumber(ENGINE_A_FIXED.off);
  */
 function rawUniformColour(k: EngineASharedKey): THREE.Color {
   const n = sharedHex(k);
-  return new THREE.Color().setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, THREE.LinearSRGBColorSpace);
+  const c = new THREE.Color().setRGB(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, THREE.LinearSRGBColorSpace);
+  colourRegistry.set(c, { role: k, base: numberToHex(n), space: "raw" });
+  return c;
 }
 
 export interface ClayMaterialOptions {
@@ -135,6 +194,7 @@ export function createClayMaterial(
   mat.userData.baseOpacity = 1;
   mat.userData.baseTransparent = false;
   mat.userData.tone = tone;
+  registerColour(mat, `tone ${tone}`, hex);
   return mat;
 }
 
@@ -155,6 +215,7 @@ export function addArchitecturalEdges(
     opacity: baseOpacity,
     depthWrite: false,
   });
+  registerColour(lineMat, "edge", lineMat.color.getHex());
   lineMat.userData.isArchitecturalEdge = true;
   lineMat.userData.baseOpacity = baseOpacity;
 
@@ -1200,6 +1261,7 @@ export function combustorRing(opts: CombustorRingOptions): THREE.Group {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
+    registerEngineShader(flameMat, { uFlameCore: "flameCore", uFlameMid: "flameMid", uFlameTail: "flameTail" });
     flameMat.userData.isFlame = true;
     flameMat.userData.isShaderFlame = true;
     flameMat.userData.baseOpacity = 0.92;
@@ -1247,6 +1309,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
     opacity: 0.04,
     depthWrite: false,
   });
+  registerColour(shadowMat, "shadow", shadowMat.color.getHex());
   const shadowPlane = new THREE.Mesh(shadowGeo, shadowMat);
   shadowPlane.name = "baseMount_shadowPlane";
   shadowPlane.position.y = opts.y;
@@ -1283,6 +1346,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
     transparent: true,
     depthWrite: false,
   });
+  registerEngineShader(contactMat, { uColor: "contact" });
   const contactShadow = new THREE.Mesh(contactGeo, contactMat);
   contactShadow.name = "baseMount_contactShadow";
   contactShadow.position.y = opts.y + 0.001;
@@ -1309,6 +1373,7 @@ export function baseMount(opts: BaseMountOptions): THREE.Group {
     opacity: 0.09,
     depthWrite: false,
   });
+  registerColour(ringMat, "ring", ringMat.color.getHex());
   const ring = new THREE.LineLoop(ringGeo, ringMat);
   ring.name = "baseMount_ring";
   group.add(ring);
@@ -1598,6 +1663,12 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  registerEngineShader(ribbonMat, {
+    uColorStart: "ribbon start",
+    uColorMid: "ribbon middle",
+    uColorEnd: "ribbon end",
+    uHighlight: "ribbonHighlight",
+  });
   ribbonMat.userData.isFlowRibbon = true;
   ribbonMat.userData.baseOpacity = ribbonBaseOpacity;
   ribbonMat.userData.baseTransparent = true;
@@ -1637,6 +1708,7 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
     opacity: particleBaseOpacity,
     depthWrite: false,
   });
+  registerColour(particleMat, "neutral", NEUTRAL_WHITE);
   particleMat.userData.isFlowRibbon = true;
   particleMat.userData.baseOpacity = particleBaseOpacity;
   particleMat.userData.baseTransparent = true;
@@ -1646,6 +1718,10 @@ export function flowRibbon(opts: FlowRibbonOptions): FlowRibbonHandle {
     particleMat,
     totalParticles,
   );
+  // Each mote takes a mix of the ribbon's three stops.
+  registerColour(instanced, "ribbon motes", stopStartHex, {
+    rule: { name: "mix", from: [stopStartHex, stopMidHex, stopEndHex].map(numberToHex) },
+  });
   instanced.name = "flowRibbon_particles";
   instanced.renderOrder = 4;
   instanced.frustumCulled = false;
@@ -2151,6 +2227,7 @@ export function glassVessel(opts: GlassVesselOptions): THREE.Group {
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
+  registerColour(mat, "glass", mat.color.getHex());
   mat.userData.isGlass = true;
   mat.userData.baseColorHex = opts.color ?? sharedHex("glass");
   mat.userData.baseOpacity = opacity;
@@ -2346,6 +2423,7 @@ export function liquidVolume(opts: LiquidVolumeOptions): THREE.Group {
     opacity,
     depthWrite: false,
   });
+  registerColour(mat, "liquid", mat.color.getHex());
   mat.userData.isLiquid = true;
   mat.userData.baseColorHex = baseHex;
   mat.userData.baseOpacity = opacity;
@@ -2406,6 +2484,10 @@ export function liquidVolume(opts: LiquidVolumeOptions): THREE.Group {
     transparent: true,
     opacity: Math.min(0.95, opacity + 0.16),
     depthWrite: false,
+  });
+  // The meniscus is derived: its base lifted toward white (ENGINE_A_DERIVATIONS.meniscus).
+  registerColour(meniscusMat, "meniscus", meniscusMat.color.getHex(), {
+    rule: { name: "lift", from: [numberToHex(baseHex)], amount: ENGINE_A_DERIVATIONS.meniscus.amount },
   });
   meniscusMat.userData.isLiquid = true;
   meniscusMat.userData.baseColorHex = meniscusColor.getHex();
@@ -2677,6 +2759,7 @@ export function mistCone(opts: MistConeOptions): MistConeHandle {
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  registerColour(veilMat, "mist veil", veilMat.color.getHex());
   veilMat.userData.isMistCone = true;
   veilMat.userData.baseOpacity = 0.065;
   veilMat.userData.baseTransparent = true;
@@ -2701,6 +2784,7 @@ export function mistCone(opts: MistConeOptions): MistConeHandle {
     opacity: baseOpacity,
     depthWrite: false,
   });
+  registerColour(dropletMat, "mist droplets", dropletMat.color.getHex());
   dropletMat.userData.isMistCone = true;
   dropletMat.userData.baseOpacity = baseOpacity;
   dropletMat.userData.baseTransparent = true;
@@ -3064,6 +3148,7 @@ export function airVolume(opts: AirVolumeOptions): AirVolumeHandle {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
+    registerEngineShader(mat, { uColor: "air", uSecondary: "airSecondary" });
     mat.userData.isAirVolume = true;
     mat.userData.layerWeight = shellWeights[i]!;
     shellMaterials.push(mat);
@@ -3158,6 +3243,7 @@ export function airVolume(opts: AirVolumeOptions): AirVolumeHandle {
     transparent: true,
     depthWrite: false,
   });
+  registerEngineShader(puffMat, { uColor: "air", uSecondary: "airSecondary" });
   puffMat.userData.isAirVolume = true;
 
   const points = new THREE.Points(puffGeo, puffMat);
@@ -3506,6 +3592,7 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  registerEngineShader(outerMat, { uPlumeCore: "plumeCore", uPlumeHot: "plumeHot", uPlumeMid: "plumeMid", uPlumeTail: "plumeTail" });
   outerMat.userData.isJetPlume = true;
   const outerMesh = new THREE.Mesh(outerGeo, outerMat);
   outerMesh.name = "jetPlume_outer";
@@ -3535,6 +3622,7 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  registerEngineShader(innerMat, { uPlumeCore: "plumeCore", uPlumeHot: "plumeHot", uPlumeMid: "plumeMid", uPlumeTail: "plumeTail" });
   innerMat.userData.isJetPlume = true;
   const innerMesh = new THREE.Mesh(innerGeo, innerMat);
   innerMesh.name = "jetPlume_inner";
@@ -3553,9 +3641,14 @@ export function jetPlume(opts: JetPlumeOptions): JetPlumeHandle {
     opacity: 0.68,
     depthWrite: false,
   });
+  registerColour(sparkMat, "neutral", NEUTRAL_WHITE);
   sparkMat.userData.isJetPlume = true;
 
   const sparks = new THREE.InstancedMesh(sparkGeo, sparkMat, sparkCount);
+  // Each spark takes a mix of the three spark colours.
+  registerColour(sparks, "sparks", sharedHex("sparkHot"), {
+    rule: { name: "mix", from: [sharedHex("sparkHot"), sharedHex("sparkMid"), sharedHex("sparkTail")].map(numberToHex) },
+  });
   sparks.name = "jetPlume_sparks";
   sparks.renderOrder = 7;
   sparks.frustumCulled = false;
@@ -3769,6 +3862,7 @@ export function gasVolume(opts: GasVolumeOptions): GasVolumeHandle {
     opacity: initOpacity,
     depthWrite: false,
   });
+  registerColour(mat, "gas", mat.color.getHex());
   mat.userData.isGas = true;
   mat.userData.baseColorHex = baseHex;
   mat.userData.baseOpacity = initOpacity;
@@ -3796,6 +3890,7 @@ export function gasVolume(opts: GasVolumeOptions): GasVolumeHandle {
     mat.color.setHex(hex);
     mat.emissive.setHex(hex);
     mat.userData.baseColorHex = hex;
+    registerColour(mat, "gas", hex);
   };
 
   const setOpacity = (o: number): void => {
@@ -4100,10 +4195,28 @@ export function cameraExtents(
   return { left: -halfW, right: halfW, top: halfH, bottom: -halfH };
 }
 
+/** One colour in the scene: its registered role and base, what is drawn now, and where it sits. */
+export interface SceneColourEntry {
+  role: string;
+  base: string;
+  live: string;
+  where: string;
+  rule?: ColourRecord["rule"];
+  /** An emissive glow: it must be a theme colour or black (no emission). */
+  glow?: boolean;
+}
+
+/** The scene's colours for the palette check, and every colour source the registry cannot place. */
+export interface SceneColours {
+  records: SceneColourEntry[];
+  problems: string[];
+}
+
 /** The hooks a stage publishes on the page, for the check gate (never through a lesson's controller). */
 export interface EngineAPageHooks {
   mounted: true;
   settled(): boolean;
+  sceneColours(): SceneColours;
 }
 
 export function createStudioStage(
@@ -4172,6 +4285,11 @@ export function createStudioStage(
   scene.add(rimLight);
 
   const hemiLight = new THREE.HemisphereLight(startPalette.hemiSky, startPalette.hemiGround, 0.68);
+  registerColour(keyLight, "keyLight", startPalette.keyLight);
+  registerColour(fillLight, "fillLight", startPalette.fillLight);
+  registerColour(rimLight, "rimLight", startPalette.rimLight);
+  registerColour(hemiLight, "hemiSky", startPalette.hemiSky);
+  registerColour(hemiLight.groundColor, "hemiGround", startPalette.hemiGround);
   scene.add(hemiLight);
 
   // Orthographic Studio Camera
@@ -4246,6 +4364,7 @@ export function createStudioStage(
     currentTheme = theme;
     markMoving();
     const pal = paletteForA(theme);
+    // Registered after the scheme's values are set, below.
     if (theme === "dark") {
       scene.background = new THREE.Color(pal.background);
       scene.environmentIntensity = 0.55;
@@ -4265,6 +4384,9 @@ export function createStudioStage(
       hemiLight.groundColor.setHex(pal.hemiGround);
       hemiLight.intensity = 0.68;
     }
+    if (scene.background instanceof THREE.Color) registerColour(scene.background, "background", pal.background);
+    registerColour(hemiLight, "hemiSky", pal.hemiSky);
+    registerColour(hemiLight.groundColor, "hemiGround", pal.hemiGround);
 
     // Update baseMount & theme-adaptive volumetric airflow / jet plume materials
     scene.traverse((obj) => {
@@ -4284,15 +4406,20 @@ export function createStudioStage(
         if (shadowMat) {
           shadowMat.opacity = theme === "dark" ? 0.12 : 0.04;
           shadowMat.color.setHex(pal.shadow);
+          registerColour(shadowMat, "shadow", pal.shadow);
         }
         if (contactMat && contactMat.uniforms) {
           const uColor = contactMat.uniforms.uColor as { value: THREE.Color } | undefined;
           const uOpacity = contactMat.uniforms.uOpacity as { value: number } | undefined;
-          if (uColor) uColor.value.setHex(pal.contact);
+          if (uColor) {
+            uColor.value.setHex(pal.contact);
+            registerColour(uColor.value, "contact", pal.contact);
+          }
           if (uOpacity) uOpacity.value = theme === "dark" ? 0.44 : 0.2;
         }
         if (ringMat) {
           ringMat.color.setHex(pal.ring);
+          registerColour(ringMat, "ring", pal.ring);
           ringMat.opacity = theme === "dark" ? 0.12 : 0.09;
         }
       }
@@ -4356,6 +4483,7 @@ export function createStudioStage(
             if (claimedMaterials.has(m)) {
               targetShader = m.clone();
               targetShader.userData = { ...m.userData };
+              copyColourRecords(m, targetShader);
             }
             claimedMaterials.add(targetShader);
             if (!seenMat.has(targetShader)) {
@@ -4369,6 +4497,7 @@ export function createStudioStage(
           if (claimedMaterials.has(m)) {
             targetMat = m.clone();
             targetMat.userData = { ...m.userData };
+            copyColourRecords(m, targetMat);
           }
           claimedMaterials.add(targetMat);
           if (!seenMat.has(targetMat)) {
@@ -4429,6 +4558,7 @@ export function createStudioStage(
         if (claimedMaterials.has(edgeMat)) {
           edgeMat = edgeMat.clone();
           edgeMat.userData = { ...child.material.userData };
+          copyColourRecords(child.material, edgeMat);
           child.material = edgeMat;
         }
         claimedMaterials.add(edgeMat);
@@ -4728,11 +4858,88 @@ export function createStudioStage(
     renderer.render(scene, camera);
   };
 
+  // The scene's colours for the palette check (rp1-home#3595, ER-D1): every registered colour with what is drawn now,
+  // and every colour source the registry cannot place. Its own call, never inside diagnostics(), which the gate polls
+  // every frame. A registered part's material is read from the base colour the render loop draws from, so focus and
+  // dim (which recolour it each frame) do not count; a liquid or gas keeps the colour its scene sets.
+  const sceneColours = (): SceneColours => {
+    const records: SceneColourEntry[] = [];
+    const problems: string[] = [];
+    const liveBase = new Map<THREE.Material, THREE.Color>();
+    for (const part of parts.values()) {
+      for (const m of part.materials) if (!m.isLiquid && !m.isGas) liveBase.set(m.material, m.baseColor);
+    }
+    const add = (rec: ColourRecord, live: string, where: string): void => {
+      records.push({ role: rec.role, base: rec.base, live, where, ...(rec.rule ? { rule: rec.rule } : {}) });
+    };
+    scene.traverse((obj) => {
+      const where = (obj.name || obj.type).slice(0, 60);
+      if (obj instanceof THREE.Sprite) {
+        problems.push(`a sprite (${where})`);
+        return;
+      }
+      if (obj instanceof THREE.Light) {
+        const rec = colourRegistry.get(obj);
+        if (rec) add(rec, readHex(obj.color), where);
+        else problems.push(`a light the engine did not create (${where})`);
+        if (obj instanceof THREE.HemisphereLight) {
+          const g = colourRegistry.get(obj.groundColor);
+          if (g) add(g, readHex(obj.groundColor), where);
+          else problems.push(`a hemisphere ground colour the engine did not set (${where})`);
+        }
+        return;
+      }
+      const material = (obj as { material?: THREE.Material | THREE.Material[] }).material;
+      if (material) {
+        for (const m of Array.isArray(material) ? material : [material]) {
+          const rec = colourRegistry.get(m);
+          if (!rec) {
+            problems.push(`a material the engine did not register (${where}, ${m.type})`);
+            continue;
+          }
+          const any = m as THREE.Material & { map?: unknown; color?: unknown; emissive?: unknown; emissiveIntensity?: number };
+          if (any.map) problems.push(`a texture map (${where})`);
+          if (m.vertexColors) problems.push(`vertex colours (${where})`);
+          if (m instanceof THREE.ShaderMaterial) {
+            if (!engineShaders.has(m)) problems.push(`a shader the engine did not write (${where})`);
+            for (const [name, u] of Object.entries(m.uniforms)) {
+              if (!(u.value instanceof THREE.Color)) continue;
+              const ur = colourRegistry.get(u.value);
+              if (ur) add(ur, readHex(u.value, ur.space === "raw"), where);
+              else problems.push(`a shader colour the engine did not register (${where}, ${name.slice(0, 30)})`);
+            }
+          } else if (any.color instanceof THREE.Color) {
+            add(rec, readHex(liveBase.get(m) ?? any.color), where);
+          }
+          if (any.emissive instanceof THREE.Color && (any.emissiveIntensity ?? 0) > 0) {
+            const glow = readHex(any.emissive);
+            records.push({ role: `${rec.role} glow`, base: glow, live: glow, where, glow: true });
+          }
+        }
+      }
+      if (obj instanceof THREE.InstancedMesh && obj.instanceColor) {
+        const ir = colourRegistry.get(obj);
+        if (ir) add(ir, ir.base, where);
+        else problems.push(`instance colours the engine did not register (${where})`);
+      }
+    });
+    if (scene.fog) problems.push("fog");
+    if (scene.background instanceof THREE.Color) {
+      const br = colourRegistry.get(scene.background);
+      if (br) add(br, readHex(scene.background), "background");
+      else problems.push("a background the engine did not set");
+    } else if (scene.background) {
+      problems.push("a background that is not a colour");
+    }
+    return { records, problems };
+  };
+
   // Page hooks for the check gate (rp1-home#3595): on a page global, the way Engine C publishes
   // __STUDIO_ENGINE_PALETTE, so every lesson gets them whatever its scene's mount() returns.
   const pageHooks: EngineAPageHooks = {
     mounted: true,
     settled: () => stableFrames >= SETTLE_STABLE_FRAMES,
+    sceneColours,
   };
   const pageGlobal = globalThis as { __STUDIO_ENGINE_A?: EngineAPageHooks };
   pageGlobal.__STUDIO_ENGINE_A = pageHooks;

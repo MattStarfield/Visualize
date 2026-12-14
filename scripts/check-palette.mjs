@@ -14,6 +14,14 @@
 // face that fails falls back silently under font-display: block) and when a badge, pill or packet label's text is
 // wider than its background (Engine C's data-ec-fit pairs), in every variant.
 //
+// With --engine A (the CLI's state for a 3D lesson) it also checks the 3D drawing, whose WebGL pixels no colour read can
+// place (rp1-home#3595): once the scene has mounted, at every step of every variant in each scheme, settled by frames
+// (--settle-frames), it reads the engine's scene-colour registry (__STUDIO_ENGINE_A.sceneColours) and requires every
+// registered colour to be in the theme FILE's engineA set (or to follow its declared derivation), what is drawn to
+// match what is registered, and no colour source outside the registry (an unregistered material, a lesson's own
+// shader, a texture map, vertex or unregistered instance colours, fog, a sprite, a background that is not a colour,
+// an empty registry). It prints one "palette-3d:" line. --nav-timeout sets the page load timeout.
+//
 // Exit: 0 when the page passes (always with --builtin), 1 on a themed failure, 2 when the check could not run.
 
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -25,9 +33,14 @@ import puppeteer from "puppeteer-core";
 import { chromePath } from "./lib/browser.mjs";
 import { readStudioConfig } from "./lib/studio-config.mjs";
 import { applyThemeToPage, loadTheme, themePieces } from "../src/studio/theme.mjs";
+import { ENGINE_A_FIXED, isHexColour, liftTowardWhite } from "../src/studio/engine-a-palette.mjs";
+import { DEFAULT_NAV_TIMEOUT_MS, DEFAULT_SETTLE_FRAMES, parseEngineArg, parseNavTimeout, parseSettleFrames, waitStageSettled } from "./check-studio.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 export const ALPHA_TOLERANCE = 0.02;
+// The CLI reads this line as text to tell an install whose palette check walks the 3D drawing's scene colours
+// (--engine A, rp1-home#3595) from one that does not.
+export const ENGINE_A_SCENE_COLOURS = true;
 export const FIT_SLACK_PX = 2;
 const SETTLE_MS = 900;
 /** Keys whose colour only reaches a filter's flood in <defs>, which is never painted as a fill or stroke. */
@@ -112,6 +125,84 @@ export function judge(colours, allowed) {
     if (!ok) outside.push({ ...c, rgb: rgbKey(p), alpha: p.a });
   }
   return outside;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/*  The 3D drawing (Engine A): its scene-colour registry against the theme (rp1-home#3595, ER-D1)                   */
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+/** Page text in a finding: printable, short, never a line break. */
+const shown = (v) => String(v ?? "").replace(/[^A-Za-z0-9 _.,:()#/-]/g, "?").slice(0, 60);
+
+/**
+ * The colours a theme FILE allows the 3D drawing in one scheme: its engineA shared values and that scheme's values,
+ * as lowercase #rrggbb. Throws when the theme has no engineA group (its 3D drawing is not themed).
+ */
+export function engineAAllowed(theme, scheme) {
+  const a = theme?.engineA;
+  if (!a || typeof a !== "object") throw new Error("the theme has no engineA group, so the 3D drawing is not themed");
+  const group = a[scheme];
+  if (!group) throw new Error(`the theme's engineA has no ${scheme} scheme`);
+  return new Set([...Object.values(a.shared ?? {}), ...Object.values(group)].filter(isHexColour).map((h) => h.toLowerCase()));
+}
+
+/** The allowed set from a page's own published Engine A palette, for --builtin (warnings only). */
+export function engineAAllowedFromPalette(palette, scheme) {
+  if (!palette || typeof palette !== "object") return new Set();
+  const group = palette[scheme] ?? {};
+  return new Set([...Object.values(palette.shared ?? {}), ...Object.values(group)].filter(isHexColour).map((h) => h.toLowerCase()));
+}
+
+/**
+ * Judges one sceneColours() report against an allowed set. Fails closed: no report, an empty registry, any colour
+ * source the registry could not place, a base outside the set, a derived colour that does not follow its rule, and a
+ * registered base that differs from what is drawn. White is allowed only as a neutral multiplier, and black only as
+ * no glow. Returns {failures, count, roles}.
+ */
+export function judgeSceneColours(report, allowed) {
+  const failures = [];
+  if (!report || typeof report !== "object" || !Array.isArray(report.records) || !Array.isArray(report.problems)) {
+    return { failures: ["the page published no scene colours (__STUDIO_ENGINE_A.sceneColours)"], count: 0, roles: 0 };
+  }
+  if (report.records.length === 0) failures.push("the scene-colour registry is empty");
+  for (const p of report.problems) failures.push(`a colour source outside the registry: ${shown(p)}`);
+  const ok = (hex) => typeof hex === "string" && allowed.has(hex.toLowerCase());
+  const roles = new Set();
+  for (const r of report.records) {
+    const role = shown(r?.role);
+    const where = shown(r?.where);
+    const base = String(r?.base ?? "").toLowerCase();
+    const live = String(r?.live ?? "").toLowerCase();
+    roles.add(role);
+    if (!isHexColour(base) || !isHexColour(live)) {
+      failures.push(`${role} at ${where}: not a readable colour`);
+      continue;
+    }
+    if (r.glow) {
+      if (!ok(live) && live !== ENGINE_A_FIXED.off) failures.push(`${role} at ${where}: glow ${live} is not in the theme`);
+      continue;
+    }
+    if (role === "neutral") {
+      if (base !== ENGINE_A_FIXED.neutral || live !== base) failures.push(`${role} at ${where}: ${live} is not the neutral white`);
+      continue;
+    }
+    const rule = r.rule;
+    if (rule && rule.name === "mix") {
+      const from = Array.isArray(rule.from) ? rule.from : [];
+      if (!from.length) failures.push(`${role} at ${where}: a mix with no colours`);
+      for (const f of from) if (!ok(f)) failures.push(`${role} at ${where}: mixes ${shown(f)}, which is not in the theme`);
+      continue;
+    }
+    if (rule && rule.name === "lift") {
+      const from = String(rule.from?.[0] ?? "").toLowerCase();
+      if (!ok(from)) failures.push(`${role} at ${where}: derived from ${shown(from)}, which is not in the theme`);
+      else if (liftTowardWhite(from, Number(rule.amount)) !== live) failures.push(`${role} at ${where}: draws ${live}, not its rule's ${liftTowardWhite(from, Number(rule.amount))}`);
+      continue;
+    }
+    if (!ok(base)) failures.push(`${role} at ${where}: ${base} is not in the theme`);
+    else if (live !== base) failures.push(`${role} at ${where}: registered ${base} but draws ${live}`);
+  }
+  return { failures, count: report.records.length, roles: roles.size };
 }
 
 /** The label pairs whose text is wider than its background less FIT_SLACK_PX. */
@@ -227,10 +318,12 @@ async function launchChrome() {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Checks one page. `theme` is a loaded theme (themed mode) or null (--builtin). Returns
- * {lines, colours, outside, font, fit, playerOnly, themed}; `lines` is what the command prints.
+ * Checks one page. `theme` is a loaded theme (themed mode) or null (--builtin). With engine "A" (from the CLI's state)
+ * it also walks the 3D drawing's scene colours at every step of every variant in each scheme, after the stage settles
+ * (counted in frames). Returns {lines, colours, outside, font, fit, playerOnly, themed, outside3d}; `lines` is what
+ * the command prints.
  */
-export async function checkPage(pagePath, theme) {
+export async function checkPage(pagePath, theme, { engine = null, navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS, settleFrames = DEFAULT_SETTLE_FRAMES } = {}) {
   const html = readFileSync(pagePath, "utf8");
   const config = readStudioConfig(html);
   if (!config) throw new Error(`${pagePath} has no STUDIO_CONFIG: not a Studio page`);
@@ -244,7 +337,7 @@ export async function checkPage(pagePath, theme) {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
-    await page.goto(pathToFileURL(resolve(pagePath)).href, { waitUntil: "load" });
+    await page.goto(pathToFileURL(resolve(pagePath)).href, { waitUntil: "load", timeout: navTimeoutMs });
     await page.waitForFunction(() => window.__studio && typeof window.__studio.seekStep === "function", { timeout: 90000 });
     // The engine publishes its palette when its stage mounts, so ask only after the first step has settled.
     await page.evaluate((s) => {
@@ -307,19 +400,83 @@ export async function checkPage(pagePath, theme) {
         }
       }
     }
+    let outside3d = 0;
+    if (engine === "A") outside3d = await walkSceneColours(page, { theme, schemes, variants, stepCount, settleFrames, lines });
+
     for (const e of errors) lines.push(`page error: ${e}`);
     const outside = outsideKeys.size;
     lines.push(`palette: ${all.size} colours, ${outside} outside, font ${font ? "ok" : "failed"}, fit ${fitBad.size ? `${fitBad.size} overflow` : "ok"}`);
-    return { lines, colours: all.size, outside, font, fit: fitBad.size, playerOnly, themed: Boolean(theme), pageErrors: errors.length };
+    return { lines, colours: all.size, outside, font, fit: fitBad.size, playerOnly, themed: Boolean(theme), pageErrors: errors.length, outside3d };
   } finally {
     await browser.close();
   }
 }
 
+/**
+ * The 3D walk: after the scene mounted, each scheme, variant and step, settled by frames, its sceneColours() judged
+ * against the theme FILE's engineA set (or, with --builtin, the page's own published palette, as warnings). Prints
+ * one "palette-3d:" summary line, which the CLI requires for a 3D lesson. Returns the number of findings.
+ */
+async function walkSceneColours(page, { theme, schemes, variants, stepCount, settleFrames, lines }) {
+  const mounted = await page.evaluate(() => window.__studio?.diagnostics?.()?.mounted === true);
+  if (!mounted) {
+    lines.push(`${theme ? "" : "warn: "}palette-3d: the page did not mount its scene, so its colours cannot be checked`);
+    return 1;
+  }
+  const warn = theme ? "" : "warn: ";
+  const seen = new Set();
+  let count = 0;
+  const roles = new Set();
+  let findings = 0;
+  for (const scheme of schemes) {
+    let allowed;
+    if (theme) {
+      try {
+        allowed = engineAAllowed(theme, scheme);
+      } catch (e) {
+        lines.push(`palette-3d: ${e.message}`);
+        return 1;
+      }
+    }
+    for (const variant of variants.length ? variants : [null]) {
+      for (let k = 0; k < Math.max(1, stepCount); k++) {
+        await page.evaluate((s, v, step) => {
+          window.__studio.setTheme(s);
+          if (v) window.__studio.setVariant(v);
+          window.__studio.seekStep(step);
+        }, scheme, variant, k);
+        const wait = await waitStageSettled(page, "A", settleFrames);
+        if (!wait.settled) {
+          lines.push(`${warn}palette-3d ${scheme} ${variant ?? "default"} step ${k}: the 3D camera did not settle in ${settleFrames} frames`);
+          findings += 1;
+          continue;
+        }
+        const report = await page.evaluate(() => {
+          const hooks = window.__STUDIO_ENGINE_A;
+          return hooks && typeof hooks.sceneColours === "function" ? hooks.sceneColours() : null;
+        });
+        if (!theme) allowed = engineAAllowedFromPalette(await page.evaluate(() => window.__STUDIO_ENGINE_A_PALETTE ?? null), scheme);
+        const judged = judgeSceneColours(report, allowed);
+        count = Math.max(count, judged.count);
+        for (const r of report?.records ?? []) roles.add(String(r?.role ?? ""));
+        for (const f of judged.failures) {
+          if (seen.has(`${scheme}|${f}`)) continue;
+          seen.add(`${scheme}|${f}`);
+          findings += 1;
+          lines.push(`${warn}palette-3d ${scheme} ${variant ?? "default"} step ${k}: ${f}`);
+        }
+      }
+    }
+  }
+  const where = theme ? "in the theme" : "in the built-in palette";
+  lines.push(`palette-3d: ${count} scene colours in ${roles.size} roles, ${findings ? `${findings} outside` : `all ${where}`}`);
+  return findings;
+}
+
 /** 1 for a themed page that failed, else 0. */
 export function exitFor(result) {
   if (!result.themed) return 0;
-  return result.outside || !result.font || result.fit || result.pageErrors ? 1 : 0;
+  return result.outside || !result.font || result.fit || result.pageErrors || result.outside3d ? 1 : 0;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -380,25 +537,49 @@ async function selfCheck(basePage) {
 /*  CLI                                                                                                             */
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-const USAGE = "usage: check-palette.mjs <page.html> (--theme <theme.json> | --builtin) | --self-check <page.html>";
+const USAGE = "usage: check-palette.mjs <page.html> (--theme <theme.json> | --builtin) [--engine A|C] [--nav-timeout <ms>] [--settle-frames <n>] | --self-check <page.html>";
+
+/** The command's arguments: {pagePath, themeFile, builtin, engine, navTimeoutMs, settleFrames}. Throws on a bad one. */
+export function parsePaletteArgs(argv) {
+  const out = { pagePath: null, themeFile: null, builtin: false, engine: null, navTimeoutMs: DEFAULT_NAV_TIMEOUT_MS, settleFrames: DEFAULT_SETTLE_FRAMES };
+  const value = (i, flag) => {
+    const v = argv[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new Error(`${flag} needs a value`);
+    return v;
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--theme") out.themeFile = value(i++, a);
+    else if (a === "--builtin") out.builtin = true;
+    else if (a === "--engine") out.engine = parseEngineArg(value(i++, a));
+    else if (a === "--nav-timeout") out.navTimeoutMs = parseNavTimeout(value(i++, a));
+    else if (a === "--settle-frames") out.settleFrames = parseSettleFrames(value(i++, a));
+    else if (!a.startsWith("--") && !out.pagePath) out.pagePath = a;
+    else throw new Error(`unknown argument ${shown(a)}`);
+  }
+  if (!out.pagePath || Boolean(out.themeFile) === out.builtin) throw new Error("one page and exactly one of --theme or --builtin");
+  return out;
+}
 
 async function main(argv) {
   if (argv[0] === "--self-check" && argv.length === 2) return selfCheck(argv[1]);
-  const [pagePath, flag, value] = argv;
-  if (!pagePath || !((flag === "--theme" && value && argv.length === 3) || (flag === "--builtin" && argv.length === 2))) {
-    console.error(USAGE);
+  let args;
+  try {
+    args = parsePaletteArgs(argv);
+  } catch (e) {
+    console.error(`palette: ${e.message}\n${USAGE}`);
     return 2;
   }
   let theme = null;
-  if (flag === "--theme") {
+  if (args.themeFile) {
     try {
-      theme = loadTheme({ file: value });
+      theme = loadTheme({ file: args.themeFile });
     } catch (e) {
       console.error(`palette: ${e.message}`);
       return 2;
     }
   }
-  const result = await checkPage(pagePath, theme);
+  const result = await checkPage(args.pagePath, theme, args);
   for (const line of result.lines) console.log(line);
   return exitFor(result);
 }
