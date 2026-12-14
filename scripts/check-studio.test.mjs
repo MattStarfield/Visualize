@@ -697,6 +697,22 @@ describe("check-studio — the 3D settle wait counts frames (rp1-home#3595)", ()
     }
   });
 
+  it("the browser-side poll ends on the wall clock when no frame ever comes", async () => {
+    // rp1-home#3595 Task 5: a starved renderer drew no frame, and the poll ran into Puppeteer's protocol timeout.
+    const saved = { window: globalThis.window, raf: globalThis.requestAnimationFrame };
+    globalThis.window = { __studio: { diagnostics: () => ({ cameraSettled: false }) } };
+    globalThis.requestAnimationFrame = () => 0;   // the frame never comes
+    try {
+      const t0 = performance.now();
+      const r = await pollEngineASettled({ max: 40, wallMs: 10, stallMs: 50 });
+      assert.deepEqual([r.settled, r.frames], [false, 0]);
+      assert.ok(performance.now() - t0 < 1000);
+    } finally {
+      globalThis.window = saved.window;
+      globalThis.requestAnimationFrame = saved.raf;
+    }
+  });
+
   it("records each viewport's waits, frames, frame rate and timeouts", () => {
     const stats = newSettleStats();
     addSettle(stats, { settled: true, frames: 12, ms: 6000 });

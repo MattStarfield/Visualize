@@ -925,10 +925,17 @@ export function checkEngineContract(diag, engine) {
 // Runs in the page: polls Engine A's settle signal once per animation frame, for at most `max` frames
 // or `wallMs` of wall time (a transport limit under the protocol timeout, never the budget), whichever
 // ends first. Returns the frames waited and the wall time they took.
-export function pollEngineASettled({ max, wallMs }) {
+export function pollEngineASettled({ max, wallMs, stallMs = NO_FRAME_LIMIT_MS }) {
   return new Promise((resolveWait) => {
     const start = performance.now();
     let frames = 0;
+    let done = false;
+    const finish = (settled) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolveWait({ settled, frames, elapsedMs: performance.now() - start });
+    };
     const settledNow = () => {
       try {
         return window.__studio?.diagnostics?.()?.cameraSettled === true;
@@ -936,16 +943,27 @@ export function pollEngineASettled({ max, wallMs }) {
         return false;
       }
     };
-    const tick = () => {
-      const elapsedMs = performance.now() - start;
-      if (settledNow()) return resolveWait({ settled: true, frames, elapsedMs });
-      if (frames >= max || elapsedMs >= wallMs) return resolveWait({ settled: false, frames, elapsedMs });
-      frames += 1;
-      requestAnimationFrame(tick);
+    // A chunk in which no frame comes at all (a starved renderer) ends at stallMs, below Puppeteer's 180 s protocol
+    // timeout, instead of crashing the gate (rp1-home#3595 Task 5). A frame slower than wallMs still counts: the wall
+    // limit is checked only when a frame is drawn, so a slow page is never failed by the clock.
+    const timer = setTimeout(() => finish(false), Math.max(wallMs, stallMs));
+    timer?.unref?.(); // Node only (a test's fake page): a poll the test abandoned does not hold the process open
+    // A frame counts when it is drawn (its callback runs), so a chunk in which no frame came reports 0 frames, which
+    // ends waitStageSettled's loop.
+    const tick = (drawn) => {
+      if (done) return;
+      if (drawn) frames += 1;
+      if (settledNow()) return finish(true);
+      if (frames >= max || performance.now() - start >= wallMs) return finish(false);
+      requestAnimationFrame(() => tick(true));
     };
-    tick();
+    tick(false);
   });
 }
+
+// The longest a settle poll waits for a single frame before it ends the chunk with none: below Puppeteer's default
+// protocolTimeout (180 s), so a renderer that has stopped drawing gives an unsettled wait, not a crashed gate.
+const NO_FRAME_LIMIT_MS = 150000;
 
 // Waits for the stage to settle before a step audit, a gate shot or a review tile. Engine C keeps its
 // SVG comparison; Engine A polls its settle signal with a budget in frames. Returns { settled, frames,
