@@ -23,6 +23,15 @@ import {
   expectedPhoneHint,
   reviewTilePlan,
   REVIEW_VIEWPORT,
+  DEFAULT_SETTLE_FRAMES,
+  addSettle,
+  checkEngineContract,
+  newSettleStats,
+  parseEngineArg,
+  parseSettleFrames,
+  pollEngineASettled,
+  settleNote,
+  waitStageSettled,
 } from "./check-studio.mjs";
 import { sheetLayout, sheetHtml } from "./lib/contact-sheet.mjs";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -284,6 +293,8 @@ const STUDIO_CONFIG = {"title":"Demo; Test","steps":[{"step":0,"narration":"A; B
       navTimeoutMs: 20000,
       reviewShots: true,
       modelPath: null,
+      engine: null,
+      settleFrames: DEFAULT_SETTLE_FRAMES,
     });
     assert.equal(parseArgs(["dist/demo.html"]).reviewShots, false);
   });
@@ -550,4 +561,143 @@ it("readStudioTheme reads a themed page's global, and null without one", () => {
 it("the toggle check asks a one-scheme page for the other scheme and expects its own", () => {
   assert.deepEqual(themeToggleChecks({}), [["dark", "dark"], ["light", "light"]]);
   assert.deepEqual(themeToggleChecks(darkCfg()), [["dark", "dark"], ["light", "dark"]]);
+});
+
+
+// ---- rp1-home#3595 Task 2: the engine from the CLI, and the 3D settle wait in frames ------------------
+
+describe("check-studio — --engine and --settle-frames", () => {
+  it("reads both flags in either form, and defaults the budget to 40 frames", () => {
+    assert.equal(DEFAULT_SETTLE_FRAMES, 40);
+    const a = parseArgs(["dist/x.html", "--engine", "A", "--settle-frames", "55"]);
+    assert.equal(a.engine, "A");
+    assert.equal(a.settleFrames, 55);
+    const c = parseArgs(["--engine=c", "--settle-frames=7", "dist/x.html"]);
+    assert.equal(c.engine, "C");
+    assert.equal(c.settleFrames, 7);
+    assert.equal(parseArgs(["dist/x.html"]).engine, null);
+  });
+
+  it("refuses an unknown engine and a budget that is not a whole number of frames", () => {
+    for (const bad of ["B", "3d", "", "AA"]) assert.throws(() => parseEngineArg(bad), /--engine needs A or C/);
+    assert.throws(() => parseArgs(["dist/x.html", "--engine"]), /--engine needs A or C/);
+    for (const bad of ["0", "-1", "1.5", "1e3", "", " 40", "100001"]) {
+      assert.throws(() => parseSettleFrames(bad), /--settle-frames needs a whole number of frames/);
+    }
+    assert.throws(() => parseArgs(["dist/x.html", "--settle-frames", "--fast"]), /--settle-frames needs a number/);
+  });
+});
+
+describe("check-studio — the engine contract (rp1-home#3595)", () => {
+  const goodA = { mounted: true, engineKind: "A", cameraSettled: false };
+  it("passes a page that mounted and agrees, and checks nothing without --engine", () => {
+    assert.deepEqual(checkEngineContract(goodA, "A"), []);
+    assert.deepEqual(checkEngineContract({ mounted: true, engineKind: "C", cameraSettled: null }, "C"), []);
+    assert.deepEqual(checkEngineContract(null, null), []);
+  });
+  it("fails a page that did not mount, under either engine", () => {
+    const [line] = checkEngineContract({ mounted: false, engineKind: "C", cameraSettled: null }, "C");
+    assert.match(line, /did not mount its scene/);
+    assert.equal(checkEngineContract(null, "A").length, 1);
+  });
+  it("fails a page whose engine disagrees with the CLI's", () => {
+    const fails = checkEngineContract({ mounted: true, engineKind: "C", cameraSettled: null }, "A");
+    assert.equal(fails.length, 1);
+    assert.match(fails[0], /--engine A, but the page reports engineKind "C"/);
+  });
+  it("fails an Engine A page without the settle signal, in one line", () => {
+    const fails = checkEngineContract({ mounted: true, engineKind: "A", cameraSettled: null }, "A");
+    assert.deepEqual(fails.length, 1);
+    assert.match(fails[0], /no Engine A settle signal/);
+  });
+  it("never quotes more than a short slice of a page's own text", () => {
+    const [line] = checkEngineContract({ mounted: true, engineKind: "A".repeat(500), cameraSettled: true }, "C");
+    assert.ok(line.length < 120, line);
+  });
+});
+
+/**
+ * A page whose Engine A settles after `settleAt` animation frames. evaluate() runs the real
+ * browser-side poll in Node with a window and requestAnimationFrame of its own.
+ */
+function fakeEngineAPage(settleAt, { framesPerChunk = Infinity } = {}) {
+  let frame = 0;
+  let chunkFrames = 0;
+  return {
+    async evaluate(fn, arg) {
+      const saved = { window: globalThis.window, raf: globalThis.requestAnimationFrame };
+      chunkFrames = 0;
+      globalThis.window = { __studio: { diagnostics: () => ({ cameraSettled: frame >= settleAt }) } };
+      globalThis.requestAnimationFrame = (cb) => {
+        if (chunkFrames >= framesPerChunk) return 0; // this chunk stops drawing
+        chunkFrames += 1;
+        setImmediate(() => {
+          frame += 1;
+          cb();
+        });
+        return 1;
+      };
+      try {
+        return await (Number.isFinite(framesPerChunk) ? Promise.race([fn(arg), stalled(arg)]) : fn(arg));
+      } finally {
+        globalThis.window = saved.window;
+        globalThis.requestAnimationFrame = saved.raf;
+      }
+    },
+    get frame() {
+      return frame;
+    },
+  };
+}
+// A chunk on a page that stops drawing ends by its wall limit; the fake ends it at once.
+const stalled = ({ wallMs }) => new Promise((r) => setTimeout(() => r({ settled: false, frames: 0, elapsedMs: wallMs }), 200));
+
+describe("check-studio — the 3D settle wait counts frames (rp1-home#3595)", () => {
+  it("passes when the camera settles within the budget, and reports the frames it waited", async () => {
+    const page = fakeEngineAPage(12);
+    const wait = await waitStageSettled(page, "A", 40);
+    assert.equal(wait.settled, true);
+    assert.equal(wait.frames, 12);
+  });
+
+  it("fails, after exactly the budget, when the camera needs more frames", async () => {
+    const page = fakeEngineAPage(12);
+    const wait = await waitStageSettled(page, "A", 8);
+    assert.equal(wait.settled, false);
+    assert.equal(wait.frames, 8);
+  });
+
+  it("keeps counting frames across wall-time chunks, so a slow page is never failed by the clock", async () => {
+    // Each evaluate() ends after its wall limit; a 1 ms limit forces many chunks.
+    const page = fakeEngineAPage(20);
+    const wait = await waitStageSettled(page, "A", 40, 1);
+    assert.equal(wait.settled, true);
+    assert.equal(wait.frames, 20);
+  });
+
+  it("ends the wait when the page draws no frame in a whole chunk", async () => {
+    const page = fakeEngineAPage(50, { framesPerChunk: 0 });
+    const wait = await waitStageSettled(page, "A", 40, 5);
+    assert.equal(wait.settled, false);
+    assert.equal(wait.frames, 0);
+  });
+
+  it("polls the real browser-side function: settled on the first look needs no frame", async () => {
+    const saved = { window: globalThis.window };
+    globalThis.window = { __studio: { diagnostics: () => ({ cameraSettled: true }) } };
+    try {
+      const r = await pollEngineASettled({ max: 40, wallMs: 1000 });
+      assert.deepEqual([r.settled, r.frames], [true, 0]);
+    } finally {
+      globalThis.window = saved.window;
+    }
+  });
+
+  it("records each viewport's waits, frames, frame rate and timeouts", () => {
+    const stats = newSettleStats();
+    addSettle(stats, { settled: true, frames: 12, ms: 6000 });
+    addSettle(stats, { settled: false, frames: 40, ms: 20000 });
+    assert.deepEqual(stats, { waits: 2, frames: 52, ms: 26000, timeouts: 1 });
+    assert.equal(settleNote("393x852", stats), "settle 393x852: 2 waits, 52 frames in 26.0 s (2.00 fps), 1 timeouts");
+  });
 });

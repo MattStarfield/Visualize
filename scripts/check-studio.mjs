@@ -460,6 +460,28 @@ export function parseNavTimeout(raw) {
   return ms;
 }
 
+// The 3D settle wait counts animation frames, never seconds (rp1-home#3595): below 10 fps every frame
+// moves the camera the same share of the way, so a seconds budget fails a slow node. The CLI passes
+// its value from one named block; 40 frames covers a preset move (about 12-14 frames) and the fades.
+export const DEFAULT_SETTLE_FRAMES = 40;
+const MAX_SETTLE_FRAMES = 100000;
+
+export function parseSettleFrames(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  const n = /^[0-9]+$/.test(text) ? Number(text) : NaN;
+  if (!(n >= 1 && n <= MAX_SETTLE_FRAMES)) {
+    throw new Error(`--settle-frames needs a whole number of frames from 1 to ${MAX_SETTLE_FRAMES}, not "${text}"`);
+  }
+  return n;
+}
+
+// The engine the CLI's state says the lesson uses: A (3D) or C (2D).
+export function parseEngineArg(raw) {
+  const text = typeof raw === "string" ? raw.trim().toUpperCase() : "";
+  if (text === "A" || text === "C") return text;
+  throw new Error(`--engine needs A or C, not "${String(raw ?? "").slice(0, 16)}"`);
+}
+
 export function parseArgs(argv) {
   let file = null;
   let shotsDir = null;
@@ -468,6 +490,8 @@ export function parseArgs(argv) {
   let navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS;
   let reviewShots = false;
   let modelPath = null;
+  let engine = null;
+  let settleFrames = DEFAULT_SETTLE_FRAMES;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--shots") {
@@ -492,9 +516,23 @@ export function parseArgs(argv) {
       i++;
     } else if (arg.startsWith("--nav-timeout=")) {
       navTimeoutMs = parseNavTimeout(arg.slice("--nav-timeout=".length));
+    } else if (arg === "--engine") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error("--engine needs A or C");
+      engine = parseEngineArg(value);
+      i++;
+    } else if (arg.startsWith("--engine=")) {
+      engine = parseEngineArg(arg.slice("--engine=".length));
+    } else if (arg === "--settle-frames") {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) throw new Error("--settle-frames needs a number of frames");
+      settleFrames = parseSettleFrames(value);
+      i++;
+    } else if (arg.startsWith("--settle-frames=")) {
+      settleFrames = parseSettleFrames(arg.slice("--settle-frames=".length));
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>]",
+        "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>] [--engine A|C] [--settle-frames <n>]",
       );
       process.exit(0);
     } else if (!arg.startsWith("--") && !file) {
@@ -502,7 +540,7 @@ export function parseArgs(argv) {
     }
   }
   if (reviewShots && !shotsDir) throw new Error("--review-shots needs --shots <dir>");
-  return { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath };
+  return { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath, engine, settleFrames };
 }
 
 async function launchStudioChrome() {
@@ -860,6 +898,87 @@ async function waitCameraSettled(page, timeoutMs = 3000) {
     .catch(() => {});
 }
 
+// With --engine from the CLI, the page must have mounted its scene and agree on its engine, and an
+// Engine A page must publish its settle signal (rp1-home#3595). Returns at most one failure line.
+export function checkEngineContract(diag, engine) {
+  if (!engine) return [];
+  const d = diag && typeof diag === "object" ? diag : {};
+  const shown = (v) => JSON.stringify(v === undefined ? null : typeof v === "string" ? v.slice(0, 16) : v);
+  if (d.mounted !== true) {
+    return [`the page did not mount its scene (diagnostics().mounted is ${shown(d.mounted)})`];
+  }
+  const kind = typeof d.engineKind === "string" ? d.engineKind.trim().toUpperCase() : "";
+  if (kind !== engine) {
+    return [`--engine ${engine}, but the page reports engineKind ${shown(d.engineKind)}`];
+  }
+  if (engine === "A" && typeof d.cameraSettled !== "boolean") {
+    return ["--engine A, but the page has no Engine A settle signal (__STUDIO_ENGINE_A); the page was built by a Visualize install without it"];
+  }
+  return [];
+}
+
+// Runs in the page: polls Engine A's settle signal once per animation frame, for at most `max` frames
+// or `wallMs` of wall time (a transport limit under the protocol timeout, never the budget), whichever
+// ends first. Returns the frames waited and the wall time they took.
+export function pollEngineASettled({ max, wallMs }) {
+  return new Promise((resolveWait) => {
+    const start = performance.now();
+    let frames = 0;
+    const settledNow = () => {
+      try {
+        return window.__studio?.diagnostics?.()?.cameraSettled === true;
+      } catch {
+        return false;
+      }
+    };
+    const tick = () => {
+      const elapsedMs = performance.now() - start;
+      if (settledNow()) return resolveWait({ settled: true, frames, elapsedMs });
+      if (frames >= max || elapsedMs >= wallMs) return resolveWait({ settled: false, frames, elapsedMs });
+      frames += 1;
+      requestAnimationFrame(tick);
+    };
+    tick();
+  });
+}
+
+// Waits for the stage to settle before a step audit, a gate shot or a review tile. Engine C keeps its
+// SVG comparison; Engine A polls its settle signal with a budget in frames. Returns { settled, frames,
+// ms }; a page that draws no frame for a whole chunk ends the wait unsettled.
+export async function waitStageSettled(page, engine, settleFrames = DEFAULT_SETTLE_FRAMES, chunkMs = 20000) {
+  if (engine !== "A") {
+    const t0 = Date.now();
+    await waitCameraSettled(page);
+    return { settled: true, frames: 0, ms: Date.now() - t0 };
+  }
+  let frames = 0;
+  let ms = 0;
+  for (;;) {
+    const r = await page.evaluate(pollEngineASettled, { max: settleFrames - frames, wallMs: chunkMs });
+    frames += r.frames;
+    ms += r.elapsedMs;
+    if (r.settled) return { settled: true, frames, ms };
+    if (frames >= settleFrames || r.frames === 0) return { settled: false, frames, ms };
+  }
+}
+
+// Per-viewport settle record: how many waits, the frames and wall time they took, and timeouts.
+export function newSettleStats() {
+  return { waits: 0, frames: 0, ms: 0, timeouts: 0 };
+}
+
+export function addSettle(stats, wait) {
+  stats.waits += 1;
+  stats.frames += wait.frames;
+  stats.ms += wait.ms;
+  if (!wait.settled) stats.timeouts += 1;
+}
+
+export function settleNote(label, stats) {
+  const fps = stats.ms > 0 && stats.frames > 0 ? (stats.frames / (stats.ms / 1000)).toFixed(2) : "n/a";
+  return `settle ${label}: ${stats.waits} waits, ${stats.frames} frames in ${(stats.ms / 1000).toFixed(1)} s (${fps} fps), ${stats.timeouts} timeouts`;
+}
+
 // The rendered diagram labels inside the stage, with their on-screen size (font size x screen scale).
 async function measureDiagramLabels(page) {
   return page.evaluate(() => {
@@ -1135,9 +1254,10 @@ export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = [
 // challenge solved across variants, so a reused page would show "Verified" in later shots), then the
 // contact sheets and review/manifest.json. Every page load takes the gate's navigation timeout.
 // Returns { failures, files, manifestSha256 }; `files` are every PNG written.
-async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTimeoutMs }) {
+async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTimeoutMs, engine = null, settleFrames = DEFAULT_SETTLE_FRAMES }) {
   const failures = [];
   const files = [];
+  const settle = newSettleStats();
   const reviewDir = join(shotsDir, REVIEW_DIR);
   rmSync(reviewDir, { recursive: true, force: true });
   mkdirSync(reviewDir, { recursive: true });
@@ -1184,6 +1304,11 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
           tile,
         );
         await waitForTransition(page, 380);
+        if (engine === "A") {
+          const wait = await waitStageSettled(page, engine, settleFrames);
+          addSettle(settle, wait);
+          if (!wait.settled) errs.push(`step ${tile.step}: the 3D camera did not settle in ${settleFrames} frames`);
+        }
         const full = join(shotsDir, tile.file);
         await page.screenshot({ path: full });
         files.push(full);
@@ -1258,19 +1383,23 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
   return {
     failures,
     files,
+    settle,
     tileCount: manifestTiles.length,
     sheetCount: manifestSheets.length,
     manifestSha256: createHash("sha256").update(manifestText).digest("hex"),
   };
 }
 
-async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser", navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS }) {
+async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfig, fast = false, runOnce = false, ua = "this browser", navTimeoutMs = DEFAULT_NAV_TIMEOUT_MS, engineArg = null, settleFrames = DEFAULT_SETTLE_FRAMES }) {
   const failures = [];
   const savedShots = [];
   const notes = [];
   let stepCount = 0;
   let variantNames = [];
   let phoneView = false;
+  // The engine from the CLI's state when it passes --engine; a direct run detects it from the page.
+  let engine = engineArg;
+  const settle = newSettleStats();
 
   const page = await browser.newPage();
   const runtimeErrors = [];
@@ -1350,7 +1479,14 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
 
     if (!contract.present || contract.missing.length) {
       failures.push(`[${vp.label}] Missing Studio contract: ${contract.missing.join(", ")}`);
-      return { failures, savedShots, stepCount, variantNames, notes, phoneView };
+      return { failures, savedShots, stepCount, variantNames, notes, phoneView, engine, settle };
+    }
+    // One clear line when the page disagrees with the CLI's engine, then stop: nothing below can be
+    // trusted on a page that did not mount or that lacks Engine A's settle signal.
+    const engineFailures = checkEngineContract(contract.diag, engineArg);
+    if (engineFailures.length) {
+      for (const f of engineFailures) failures.push(`[${vp.label}] ${f}`);
+      return { failures, savedShots, stepCount, variantNames, notes, phoneView, engine, settle };
     }
     if (contract.stepsLen < 2) {
       failures.push(`[${vp.label}] Expected steps.length >= 2, got ${contract.stepsLen}`);
@@ -1358,7 +1494,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     stepCount = contract.stepsLen;
     variantNames = contract.variants;
     const defaultVariant = variantNames[0] ?? null;
-    const engine = normalizeEngineId(contract.detectedEngine);
+    engine = engineArg ?? normalizeEngineId(contract.detectedEngine);
     phoneView = parsedConfig?.phoneView === true;
     const diag = contract.diag || {};
     const diagStepsMeta = Array.isArray(diag.stepsMeta) ? diag.stepsMeta : [];
@@ -1405,6 +1541,11 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     for (let k = 0; k < stepCount; k++) {
       await page.evaluate((idx) => window.__studio.seekStep(idx), k);
       await settleFrames(page, 6);
+      if (engine === "A") {
+        const wait = await waitStageSettled(page, engine, settleFrames);
+        addSettle(settle, wait);
+        if (!wait.settled) failures.push(`[${vp.label}] step ${k}: the 3D camera did not settle in ${settleFrames} frames`);
+      }
 
       const snap = await page.evaluate((phone) => {
         const st = window.__studio.state();
@@ -1692,6 +1833,11 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
           cap,
         );
         await waitForTransition(page, 380);
+        if (engine === "A") {
+          const wait = await waitStageSettled(page, engine, settleFrames);
+          addSettle(settle, wait);
+          if (!wait.settled) failures.push(`[${vp.label}] shot ${cap.name}: the 3D camera did not settle in ${settleFrames} frames`);
+        }
         const shotPath = join(shotsDir, cap.name);
         await page.screenshot({ path: shotPath });
         savedShots.push(shotPath);
@@ -1819,7 +1965,7 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
     await page.close();
   }
 
-  return { failures, savedShots, stepCount, variantNames, notes, phoneView };
+  return { failures, savedShots, stepCount, variantNames, notes, phoneView, engine, settle };
 }
 
 // Imports the model (the lesson's own code, run where the gate runs the lesson) and checks the
@@ -1860,12 +2006,16 @@ async function auditAgainstModel(html, config, absModel) {
 }
 
 async function main() {
-  const { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath } = parseArgs(process.argv.slice(2));
+  const { file, shotsDir, fast, allSteps, navTimeoutMs, reviewShots, modelPath, engine, settleFrames } = parseArgs(process.argv.slice(2));
   if (!file) {
     console.error(
-      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>]",
+      "Usage: node scripts/check-studio.mjs <page.html> [--shots <dir>] [--fast] [--all-steps] [--nav-timeout <ms>] [--review-shots] [--model <model.mjs>] [--engine A|C] [--settle-frames <n>]",
     );
     process.exit(1);
+  }
+
+  if (!engine) {
+    console.warn("WARN: no --engine: the engine is detected from the page (the CLI always passes --engine)");
   }
 
   const absFile = resolve(file);
@@ -1918,6 +2068,7 @@ async function main() {
   let review = null;
   let stepsSummary = 0;
   let variantsSummary = 0;
+  let reviewEngine = engine;
   const notes = [];
 
   try {
@@ -1932,9 +2083,13 @@ async function main() {
         runOnce: i === 0,
         ua,
         navTimeoutMs,
+        engineArg: engine,
+        settleFrames,
       });
       allFailures.push(...res.failures);
       notes.push(...res.notes);
+      if (res.engine === "A") notes.push(settleNote(vp.label, res.settle));
+      if (i === 0 && !reviewEngine) reviewEngine = res.engine;
       savedShots.push(...res.savedShots);
       if (i === 0) {
         stepsSummary = res.stepCount;
@@ -1942,8 +2097,15 @@ async function main() {
       }
     }
     if (reviewShots) {
-      review = await captureReviewShots(browser, url, { shotsDir: absShotsDir, parsedConfig, navTimeoutMs });
+      review = await captureReviewShots(browser, url, {
+        shotsDir: absShotsDir,
+        parsedConfig,
+        navTimeoutMs,
+        engine: reviewEngine,
+        settleFrames,
+      });
       allFailures.push(...review.failures);
+      if (reviewEngine === "A") notes.push(settleNote("review", review.settle));
     }
   } finally {
     await browser.close();
