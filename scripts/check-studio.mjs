@@ -33,6 +33,9 @@ import { auditChallenges, auditNumbers, headerNumbers, modelConstants, modelTabl
 import { safeScript, stripExports } from "../src/studio/director.mjs";
 
 export const CHECK_STAMP_FILE = ".studio-check.json";
+// The CLI reads this line as text to tell an install whose gate checks 3D callouts at phone sizes and
+// shoots 3D phone tiles (rp1-home#3595) from one that does not.
+export const ENGINE_A_PHONE_CHECKS = true;
 export const BAD_VALUE_RE = /(?:^|[^A-Za-z0-9_])(?:-?Infinity|NaN|undefined)(?:$|[^A-Za-z0-9_])/;
 
 export function normalizeEngineId(engine) {
@@ -1227,7 +1230,7 @@ export const REVIEW_PHONE_VIEWPORT = Object.freeze({ label: "393x852", width: 39
 // variant then step, in the default scheme. Each tile is named and recorded by the scheme it shows; a
 // page without a theme shows light then dark, as before. A page without variants counts as one variant
 // named "default". File names use the variant's index, because names are free text.
-export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = ["light", "dark"], defaultScheme = "light" }) {
+export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = ["light", "dark"], defaultScheme = "light", engine = null }) {
   const variants = variantNames.length ? variantNames : ["default"];
   const last = Math.max(0, stepCount - 1);
   const others = schemes.filter((s) => s !== defaultScheme);
@@ -1243,10 +1246,18 @@ export function reviewTilePlan({ stepCount, variantNames, phoneView, schemes = [
         second.push({ file: `${REVIEW_DIR}/step${k}-v${vi}-${scheme}.png`, step: k, variant, variantIndex: vi, theme: scheme, viewport: REVIEW_VIEWPORT.label });
       }
     }
-    if (phoneView) {
-      for (let k = 0; k < stepCount; k++) {
-        phone.push({ file: `${REVIEW_DIR}/phone-step${k}-v${vi}.png`, step: k, variant, variantIndex: vi, theme: defaultScheme, viewport: REVIEW_PHONE_VIEWPORT.label });
-      }
+    // Phone tiles: every step of every variant with a phone view. An Engine A lesson has no phone
+    // view but fits an upright phone (rp1-home#3595): every step of its first variant and the last
+    // step of each other one. Always in the default scheme (a one-scheme theme ignores setTheme).
+    const phoneSteps = phoneView
+      ? Array.from({ length: stepCount }, (_, k) => k)
+      : engine === "A"
+        ? vi === 0
+          ? Array.from({ length: stepCount }, (_, k) => k)
+          : stepCount > 0 ? [last] : []
+        : [];
+    for (const k of phoneSteps) {
+      phone.push({ file: `${REVIEW_DIR}/phone-step${k}-v${vi}.png`, step: k, variant, variantIndex: vi, theme: defaultScheme, viewport: REVIEW_PHONE_VIEWPORT.label });
     }
   });
   return { desktop: [...primary, ...second], phone };
@@ -1270,7 +1281,7 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
     .filter(Boolean);
   const phoneView = parsedConfig?.phoneView === true;
   const { schemes, defaultScheme } = pageSchemes(parsedConfig);
-  const plan = reviewTilePlan({ stepCount, variantNames, phoneView, schemes, defaultScheme });
+  const plan = reviewTilePlan({ stepCount, variantNames, phoneView, schemes, defaultScheme, engine });
 
   async function shootVariant(vp, vi, tiles) {
     const page = await browser.newPage();
@@ -1326,7 +1337,8 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
   const variantCount = Math.max(1, variantNames.length);
   for (let vi = 0; vi < variantCount; vi++) {
     await shootVariant(REVIEW_VIEWPORT, vi, plan.desktop.filter((t) => t.variantIndex === vi));
-    if (phoneView) await shootVariant(REVIEW_PHONE_VIEWPORT, vi, plan.phone.filter((t) => t.variantIndex === vi));
+    const phoneTiles = plan.phone.filter((t) => t.variantIndex === vi);
+    if (phoneTiles.length) await shootVariant(REVIEW_PHONE_VIEWPORT, vi, phoneTiles);
   }
 
   const caption = (t) => `step ${t.step} · ${t.variant} · ${t.viewport === REVIEW_VIEWPORT.label ? t.theme : "phone"}`;
@@ -1372,7 +1384,9 @@ async function captureReviewShots(browser, url, { shotsDir, parsedConfig, navTim
   const manifest = {
     schema_version: 1,
     viewport: REVIEW_VIEWPORT.label,
-    phone_viewport: phoneView ? REVIEW_PHONE_VIEWPORT.label : null,
+    phone_viewport: plan.phone.length ? REVIEW_PHONE_VIEWPORT.label : null,
+    // The engine the tiles were planned for; review verify expects the same phone tiles from it.
+    engine: engine === "A" || engine === "C" ? engine : null,
     steps: stepCount,
     variants: variantNames.length ? variantNames : ["default"],
     schemes,
@@ -1648,9 +1662,9 @@ async function auditViewport(browser, url, vp, { shotsDir, allSteps, parsedConfi
           title: sStep.title,
           rawCalloutCount,
           callouts: declaredCallouts,
-          // At phone sizes the rendered-callout checks run on 2D (Engine C) pages only: a 3D
-          // scene's anchors leave a portrait frame whatever the player does.
-          visibleCallouts: vp.phone && engine !== "C" ? undefined : Array.isArray(state.callouts) ? state.callouts : [],
+          // Every engine at every size: a 3D scene keeps the model's full width on an upright phone
+          // (rp1-home#3595, M-D1), so its callouts are held to the phone viewport too.
+          visibleCallouts: Array.isArray(state.callouts) ? state.callouts : [],
           focus: dStep?.focus ?? sStep.focus ?? null,
           reveal: dStep?.reveal ?? sStep.reveal ?? null,
           camera: dStep?.camera ?? sStep.camera ?? null,

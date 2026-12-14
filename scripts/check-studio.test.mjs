@@ -705,3 +705,57 @@ describe("check-studio — the 3D settle wait counts frames (rp1-home#3595)", ()
     assert.equal(settleNote("393x852", stats), "settle 393x852: 2 waits, 52 frames in 26.0 s (2.00 fps), 1 timeouts");
   });
 });
+
+
+// ---- rp1-home#3595 Task 4: 3D callouts at phone sizes, and 3D phone tiles ---------------------------
+
+describe("check-studio — Engine A phone checks and tiles (rp1-home#3595)", () => {
+  it("plans 3D phone tiles without a phone view: every step of the first variant, each other's last step", () => {
+    const plan = reviewTilePlan({ stepCount: 3, variantNames: ["a", "b"], phoneView: false, schemes: ["dark"], defaultScheme: "dark", engine: "A" });
+    assert.deepEqual(
+      plan.phone.map((t) => `${t.viewport}|${t.theme}|${t.variant}|${t.step}`),
+      ["393x852|dark|a|0", "393x852|dark|a|1", "393x852|dark|a|2", "393x852|dark|b|2"],
+    );
+  });
+
+  it("plans no phone tiles for a 2D page without a phone view, and keeps the phone-view plan as it was", () => {
+    assert.deepEqual(reviewTilePlan({ stepCount: 3, variantNames: ["a"], phoneView: false, engine: "C" }).phone, []);
+    assert.deepEqual(reviewTilePlan({ stepCount: 3, variantNames: ["a"], phoneView: false }).phone, []);
+    const pv = reviewTilePlan({ stepCount: 2, variantNames: ["a", "b"], phoneView: true });
+    assert.equal(pv.phone.length, 4);
+  });
+
+  it("matches the review side's expected tiles for a 3D lesson", async () => {
+    const { expectedReviewTiles } = await import("./studio-review.mjs");
+    const cfg = {
+      steps: [{}, {}, {}],
+      variants: [{ name: "a" }, { name: "b" }],
+      theme: null,
+    };
+    const plan = reviewTilePlan({ stepCount: 3, variantNames: ["a", "b"], phoneView: false, engine: "A" });
+    const planned = [...plan.desktop, ...plan.phone].map((t) => `${t.viewport}|${t.theme}|${t.variant}|${t.step}`).sort();
+    assert.deepEqual(planned, [...expectedReviewTiles(cfg, "A")].sort());
+  });
+
+  it("fails a 3D callout outside the upright phone viewport", () => {
+    const fails = auditStepMeta(
+      {
+        step: 3,
+        rawCalloutCount: 2,
+        callouts: [{ target: "fan", label: "Fan" }, { target: "core", label: "Core" }],
+        visibleCallouts: [
+          { target: "fan", label: "Fan", x: 40, y: 200, w: 80, h: 24 },
+          { target: "core", label: "Core", x: 360, y: 300, w: 80, h: 24 },
+        ],
+        telemetry: [],
+      },
+      { engine: "A", viewport: { width: 393, height: 852 } },
+    );
+    assert.ok(fails.some((f) => /callout "Core" out of viewport/.test(f)), fails.join("\n"));
+  });
+
+  it("publishes the token the CLI reads as text", async () => {
+    const mod = await import("./check-studio.mjs");
+    assert.equal(mod.ENGINE_A_PHONE_CHECKS, true);
+  });
+});

@@ -1365,3 +1365,65 @@ describe("a page theme with one scheme: shots, tiles and the brief", () => {
     assert.deepEqual(themeGuidance(seamCfg(), makePage(seamCfg())), { themeLines: null, oneScheme: null });
   });
 });
+
+
+// ---- rp1-home#3595 Task 4: phone tiles for an Engine A lesson, and the 3D drawing's theme guidance ----
+
+describe("studio-review — Engine A phone tiles (rp1-home#3595)", () => {
+  const phoneKeys = (cfg, engine) => [...expectedReviewTiles(cfg, engine)].filter((k) => k.startsWith("393x852"));
+
+  it("expects every step of the first variant and the last step of each other, in the default scheme", () => {
+    assert.deepEqual(phoneKeys(seamCfg(), "A"), [
+      "393x852|light|busy|0",
+      "393x852|light|busy|1",
+      "393x852|light|busy|2",
+      "393x852|light|quiet|2",
+    ]);
+    // A one-scheme dark theme shoots its phone tiles dark, never light.
+    assert.ok(phoneKeys(themedCfg(), "A").every((k) => k.startsWith("393x852|dark|")));
+  });
+
+  it("expects no phone tiles for an Engine C page without a phone view, or without an engine", () => {
+    assert.deepEqual(phoneKeys(seamCfg(), "C"), []);
+    assert.deepEqual(phoneKeys(seamCfg(), null), []);
+    assert.deepEqual(phoneKeys(seamCfg()), []);
+  });
+
+  it("reads the engine from the manifest: a 3D manifest missing a phone tile is a coverage error", () => {
+    const cfg = seamCfg();
+    const all = [...expectedReviewTiles(cfg, "A")].map((k) => {
+      const [viewport, theme, variant, step] = k.split("|");
+      return { viewport, theme, variant, step: Number(step) };
+    });
+    assert.deepEqual(reviewCoverageErrors({ engine: "A", tiles: all }, cfg), []);
+    const missing = reviewCoverageErrors({ engine: "A", tiles: all.filter((t) => !(t.viewport === "393x852" && t.step === 1)) }, cfg);
+    assert.equal(missing.length, 1);
+    assert.match(missing[0], /393x852\|light\|busy\|1/);
+    // The same tiles under a manifest that names no engine are extras, as before.
+    assert.ok(reviewCoverageErrors({ tiles: all }, cfg).some((e) => /4 tile\(s\) the page does not have/.test(e)));
+  });
+});
+
+describe("studio-review — the 3D drawing's theme guidance (rp1-home#3595)", () => {
+  const pageWith = (global) => `<!doctype html>
+<html data-theme="dark">
+<body>
+<script>globalThis.STUDIO_THEME = ${JSON.stringify(global)};</script>
+<script>
+const STUDIO_CONFIG = ${JSON.stringify({ ...themedCfg(), voice: null })};
+</script>
+</body>
+</html>
+`;
+  it("tells the pictures reviewer the 3D drawing is themed when the theme carries engineA", () => {
+    const g = { schemes: ["dark"], engineC: { light: DARK_ENGINE, dark: DARK_ENGINE }, engineA: { clayLight: "#d8d4cb" } };
+    const joined = themeGuidance(themedCfg(), pageWith(g)).themeLines.join("\n");
+    assert.ok(joined.includes("the 3D drawing is themed too"), joined);
+    assert.ok(!joined.includes("keeps its built-in look"));
+  });
+  it("keeps the built-in-look line when the theme has no engineA group", () => {
+    const g = { schemes: ["dark"], engineC: { light: DARK_ENGINE, dark: DARK_ENGINE } };
+    const joined = themeGuidance(themedCfg(), pageWith(g)).themeLines.join("\n");
+    assert.ok(joined.includes("the 3D drawing keeps its built-in look"));
+  });
+});

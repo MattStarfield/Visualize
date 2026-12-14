@@ -102,10 +102,13 @@ export function readReviewManifest(absShots) {
 /**
  * The review tiles a page needs, as "viewport|theme|variant|step" keys: every step of every variant
  * in the page's default scheme, step 0 and the last step of every variant in each other scheme it
- * shows, and with phoneView every step of every variant on the phone, in the default scheme. A page
- * without a theme shows light then dark. A page without variants has one variant named "default".
+ * shows, and with phoneView every step of every variant on the phone, in the default scheme. An
+ * Engine A page (engine "A", from the manifest the gate writes) has no phone view but fits an upright
+ * phone (rp1-home#3595): it needs every step of its first variant on the phone and the last step of
+ * each other one. A page without a theme shows light then dark. A page without variants has one
+ * variant named "default". The same plan as check-studio.mjs reviewTilePlan.
  */
-export function expectedReviewTiles(config) {
+export function expectedReviewTiles(config, engine = null) {
   const { schemes, defaultScheme } = pageSchemes(config);
   const steps = Array.isArray(config?.steps) ? config.steps.length : 0;
   const names = Array.isArray(config?.variants) && config.variants.length
@@ -113,13 +116,19 @@ export function expectedReviewTiles(config) {
     : ["default"];
   const keys = new Set();
   const last = Math.max(0, steps - 1);
-  for (const v of names) {
+  names.forEach((v, vi) => {
     for (let k = 0; k < steps; k++) keys.add(`${REVIEW_VIEWPORT}|${defaultScheme}|${v}|${k}`);
     for (const scheme of schemes.filter((s) => s !== defaultScheme)) {
       for (const k of last > 0 ? [0, last] : steps ? [0] : []) keys.add(`${REVIEW_VIEWPORT}|${scheme}|${v}|${k}`);
     }
-    if (config?.phoneView === true) for (let k = 0; k < steps; k++) keys.add(`${REVIEW_PHONE_VIEWPORT}|${defaultScheme}|${v}|${k}`);
-  }
+    if (config?.phoneView === true) {
+      for (let k = 0; k < steps; k++) keys.add(`${REVIEW_PHONE_VIEWPORT}|${defaultScheme}|${v}|${k}`);
+    } else if (engine === "A") {
+      for (const k of vi === 0 ? Array.from({ length: steps }, (_, n) => n) : steps ? [last] : []) {
+        keys.add(`${REVIEW_PHONE_VIEWPORT}|${defaultScheme}|${v}|${k}`);
+      }
+    }
+  });
   return keys;
 }
 
@@ -127,7 +136,7 @@ const tileKey = (t) => `${t?.viewport}|${t?.theme}|${t?.variant}|${t?.step}`;
 
 /** Missing and extra review tiles of a manifest against the page's steps and variants, as messages. */
 export function reviewCoverageErrors(manifest, config) {
-  const want = expectedReviewTiles(config);
+  const want = expectedReviewTiles(config, manifest?.engine === "A" ? "A" : null);
   const have = new Set(manifest.tiles.map(tileKey));
   const out = [];
   const missing = [...want].filter((k) => !have.has(k));
@@ -215,7 +224,12 @@ export function themeGuidance(config, html) {
       lines.push(`  - ${scheme}: the player chrome uses the theme (ground ${pal.bg}).`);
     }
   }
-  if (!drawingThemed) {
+  // rp1-home#3595: a theme carrying an engineA group themes the 3D drawing too, and the palette check
+  // has verified every colour the scene draws against it.
+  const engineAThemed = Boolean(global?.engineA && typeof global.engineA === "object" && !Array.isArray(global.engineA));
+  if (engineAThemed) {
+    lines.push("  - Engine A (3D Physical CAD): the 3D drawing is themed too: its solids, accents, edges, lights and ground use this theme's engineA colours, and the palette check verified every colour the scene draws. Judge form, legibility and contrast, not the hues.");
+  } else if (!drawingThemed) {
     lines.push("  - Engine A (3D Physical CAD): the 3D drawing keeps its built-in look (matte-clay cutaway solids with thin architectural contour edges); only the player chrome is themed. Do not hold the drawing to the theme's tones.");
   }
   if (oneScheme) lines.push(`  - This theme has one scheme (${oneScheme}); every shot shows it, and each file is named by it.`);
