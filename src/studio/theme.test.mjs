@@ -31,13 +31,14 @@ function sampleCopy(edit) {
   return dir;
 }
 
+// The errors a theme loads with: the thrown message, or (rp1-home#3595, D2a) the engineA group's errors, which do not
+// throw because they fail only the 3D drawing.
 function errorsOf(dir) {
   try {
-    loadTheme({ file: join(dir, "theme.json") });
+    return (loadTheme({ file: join(dir, "theme.json") }).engineAErrors ?? []).join("\n");
   } catch (e) {
     return e.message;
   }
-  return "";
 }
 
 describe("theme: key lists come from this repository", () => {
@@ -138,6 +139,20 @@ describe("theme: validation", () => {
       /engineA\.light\.background: must equal engineC\.light\.bg/,
     );
     assert.equal(errorsOf(withEngineA((a, t) => { a.light.background = t.engineC.light.bg.toUpperCase(); })), "");
+  });
+
+  it("loads a theme whose engineA is bad without it, so 2D pages build, and says why (Matt's D2a)", () => {
+    const dir = withEngineA((a) => { a.shared.gold = "rgba(1, 2, 3, 0.5)"; });
+    const t = loadTheme({ file: join(dir, "theme.json") });
+    assert.equal("engineA" in t, false);
+    assert.deepEqual(t.engineAErrors, ["engineA.shared.gold: not a #rrggbb colour (the 3D drawing takes no alpha)"]);
+    assert.match(t.sha256, /^[0-9a-f]{64}$/);
+    assert.equal("engineA" in themePieces(t).pageGlobal, false);
+    const out = [], err = [];
+    const code = themeCli(["validate", join(dir, "theme.json")], { write: (x) => out.push(x) }, { write: (x) => err.push(x) });
+    assert.equal(code, 0);
+    assert.equal(out.join(""), `ok ${t.name} ${t.sha256}\n`);
+    assert.equal(err.join(""), "warn engineA.shared.gold: not a #rrggbb colour (the 3D drawing takes no alpha)\n");
   });
 
   it("names no repository or issue in an engineA error", () => {

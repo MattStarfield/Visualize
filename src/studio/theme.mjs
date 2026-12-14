@@ -207,7 +207,8 @@ function checkFonts(fonts, dir, errors) {
 
 /**
  * Checks a theme object. `dir` is the folder its font and licence sit in (null when there is none: a theme with a
- * sans face then fails). Returns {errors, fontBytes}; every error names its key.
+ * sans face then fails). Returns {errors, engineAErrors, fontBytes}; every error names its key. The engineA group's
+ * errors are kept apart (Matt's ruling D2a, rp1-home#3595): they fail only the 3D drawing, so 2D pages still build.
  */
 export function validateTheme(obj, dir) {
   const errors = [];
@@ -252,8 +253,9 @@ export function validateTheme(obj, dir) {
     else for (const k of Object.keys(v)) if (k !== "light" && k !== "dark") errors.push(`${group}.${k}: not a scheme`);
     for (const s of ["light", "dark"]) if (has(v, s)) check(v[s], `${group}.${s}`);
   }
-  if (has(obj, "engineA")) checkEngineA(obj.engineA, schemes, obj.engineC, errors);
-  return { errors, fontBytes: errors.length ? null : fontBytes };
+  const engineAErrors = [];
+  if (has(obj, "engineA")) checkEngineA(obj.engineA, schemes, obj.engineC, engineAErrors);
+  return { errors, engineAErrors, fontBytes: errors.length ? null : fontBytes };
 }
 
 /**
@@ -325,10 +327,14 @@ export function loadTheme({ theme, file, dir } = {}) {
     }
     head = r.bytes;
   }
-  const { errors, fontBytes } = validateTheme(obj, folder);
+  const { errors, engineAErrors, fontBytes } = validateTheme(obj, folder);
   if (errors.length) throw new Error(`invalid theme:\n  ${errors.join("\n  ")}`);
   const sha256 = createHash("sha256").update(head).update(fontBytes ?? Buffer.alloc(0)).digest("hex");
-  return { ...obj, sha256, fontBytes };
+  if (!engineAErrors.length) return { ...obj, sha256, fontBytes };
+  // A bad engineA group is dropped, so the page's 3D drawing keeps the built-in look; engineAErrors says why, and the
+  // Visualize CLI refuses 3D lessons in this theme (rp1-home#3595, D2a). The sha256 is still the file's.
+  const { engineA: _dropped, ...rest } = obj;
+  return { ...rest, sha256, fontBytes, engineAErrors };
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -465,6 +471,7 @@ export function themeCli(argv, out = process.stdout, err = process.stderr) {
   if (cmd === "validate" && rest.length === 1) {
     try {
       const t = loadTheme({ file: rest[0] });
+      for (const e of t.engineAErrors ?? []) err.write(`warn ${e}\n`);
       out.write(`ok ${t.name} ${t.sha256}\n`);
       return 0;
     } catch (e) {

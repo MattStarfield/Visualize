@@ -1814,6 +1814,9 @@ export function studioPage(o = {}) {
   const hint = o.hint === undefined ? "Drag to orbit · Scroll to zoom" : String(o.hint ?? "");
   const sceneId = String(o.sceneId ?? "studio");
   const theme = loadTheme({ theme: o.theme ?? undefined, dir: o.themeDir });
+  if (theme?.engineAErrors?.length) {
+    console.warn(`theme ${theme.name}: its engineA group is invalid (${theme.engineAErrors.length} errors), so the 3D drawing keeps the built-in look`);
+  }
   const pieces = theme ? themePieces(theme) : null;
   const oneScheme = Boolean(pieces && pieces.config.schemes.length === 1);
   const themeDefault = pieces ? pieces.defaultScheme : o.themeDefault === "dark" ? "dark" : "light";
